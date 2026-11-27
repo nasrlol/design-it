@@ -63,7 +63,7 @@ sed "s|^Exec=${NAME}|Exec=${PREFIX}/bin/${NAME}|" "data/${NAME}.desktop" > "${AP
 chmod 644 "${APP_DIR}/${NAME}.desktop"
 
 if [ -d "docs" ]; then
-	install -Dm644 README.md            "${DOC_DIR}/README.md"
+	install -Dm644 help.txt             "${DOC_DIR}/help.txt"
 	install -Dm644 docs/DESIGNING.md    "${DOC_DIR}/DESIGNING.md"
 	install -Dm644 docs/IMPORT_AND_DSL.md "${DOC_DIR}/IMPORT_AND_DSL.md"
 fi
