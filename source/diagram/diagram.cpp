@@ -1,0 +1,717 @@
+//- names & labels
+
+global_variable const char *diagram_node_kind_names[NODE_KIND_COUNT] = {
+	"struct", "class", "interface", "enum", "module", "system", "storage", "state", "note",
+};
+
+global_variable const char *diagram_node_kind_badges[NODE_KIND_COUNT] = {
+	"STRUCT", "CLASS", "IFACE", "ENUM", "MODULE", "SYSTEM", "STORE", "STATE", "NOTE",
+};
+
+global_variable const char *diagram_border_style_names[BORDER_STYLE_COUNT] = {
+	"solid", "dashed", "double",
+};
+
+global_variable const char *diagram_edge_kind_names[EDGE_KIND_COUNT] = {
+	"association", "dependency", "inheritance", "implements", "composition", "aggregation", "dataflow", "async", "bidirectional", "link",
+};
+
+global_variable const char *diagram_edge_kind_symbols[EDGE_KIND_COUNT] = {
+	"->", "..>", "-|>", "..|>", "*->", "o->", "==>", "~>", "<->", "--",
+};
+
+global_variable const char *diagram_edge_routing_names[ROUTE_COUNT] = {
+	"auto", "orthogonal", "straight", "bezier",
+};
+
+global_variable const char *diagram_port_side_names[PORT_COUNT] = {
+	"auto", "north", "south", "east", "west",
+};
+
+internal const char *node_kind_name(u32 kind) { return kind < NODE_KIND_COUNT ? diagram_node_kind_names[kind] : "?"; }
+internal const char *node_kind_badge(u32 kind) { return kind < NODE_KIND_COUNT ? diagram_node_kind_badges[kind] : "?"; }
+internal const char *border_style_name(u32 style) { return style < BORDER_STYLE_COUNT ? diagram_border_style_names[style] : "?"; }
+internal const char *edge_kind_name(u32 kind) { return kind < EDGE_KIND_COUNT ? diagram_edge_kind_names[kind] : "?"; }
+internal const char *edge_kind_symbol(u32 kind) { return kind < EDGE_KIND_COUNT ? diagram_edge_kind_symbols[kind] : "?"; }
+internal const char *edge_routing_name(u32 routing) { return routing < ROUTE_COUNT ? diagram_edge_routing_names[routing] : "?"; }
+internal const char *port_side_name(u32 port) { return port < PORT_COUNT ? diagram_port_side_names[port] : "?"; }
+
+//- helpers
+
+internal void diagram_make_key(Diagram *d, char *out, u32 out_size, const char *name, u32 id)
+{
+	char base[36];
+	u32  n = 0;
+	for(const char *at = name; *at && n + 1 < sizeof(base); ++at) {
+		char c = *at;
+		if(c >= 'A' && c <= 'Z') c += 32;
+		if((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) base[n++] = c;
+		else if(n > 0 && base[n - 1] != '_') base[n++] = '_';
+	}
+	while(n > 0 && base[n - 1] == '_') --n;
+	base[n] = 0;
+	if(n == 0) snprintf(base, sizeof(base), "node");
+	if(diagram_find_node_by_key(d, base) < 0) {
+		snprintf(out, out_size, "%s", base);
+	} else {
+		snprintf(out, out_size, "%s_%u", base, id);
+	}
+}
+
+//- lifecycle
+
+internal void diagram_init(Arena *arena, Diagram *d)
+{
+	MemSetZero(d, sizeof(*d));
+	d->arena           = arena;
+	d->node_cap        = DIAGRAM_MAX_NODES;
+	d->edge_cap        = DIAGRAM_MAX_EDGES;
+	d->section_cap     = DIAGRAM_MAX_SECTIONS;
+	d->member_cap      = DIAGRAM_MAX_MEMBERS;
+	d->nodes           = PushArrayZero(arena, DiagramNode, d->node_cap);
+	d->edges           = PushArrayZero(arena, DiagramEdge, d->edge_cap);
+	d->sections        = PushArrayZero(arena, NodeSection, d->section_cap);
+	d->members         = PushArrayZero(arena, NodeMember, d->member_cap);
+	d->next_id         = 1;
+	d->default_routing = ROUTE_ORTHOGONAL;
+	d->focus_hops      = 1;
+	snprintf(d->title, sizeof(d->title), "Untitled Architecture");
+	for(u32 i = 0; i < DIAGRAM_UNDO_LEVELS; ++i) {
+		d->undo_arenas[i] = ArenaCreate(MiB(4));
+	}
+}
+
+internal void diagram_clear(Diagram *d)
+{
+	if(d->node_count) MemSetZero(d->nodes, sizeof(DiagramNode) * d->node_count);
+	if(d->edge_count) MemSetZero(d->edges, sizeof(DiagramEdge) * d->edge_count);
+	if(d->section_count) MemSetZero(d->sections, sizeof(NodeSection) * d->section_count);
+	if(d->member_count) MemSetZero(d->members, sizeof(NodeMember) * d->member_count);
+	d->node_count    = 0;
+	d->live_nodes    = 0;
+	d->edge_count    = 0;
+	d->live_edges    = 0;
+	d->section_count = 0;
+	d->member_count  = 0;
+	d->tag_count     = 0;
+	d->next_id       = 1;
+	d->dirty         = false;
+	d->focus_mode    = false;
+	++d->version;
+}
+
+//- queries
+
+internal s32 diagram_find_node_by_key(Diagram *d, const char *key)
+{
+	if(!key || !key[0]) return -1;
+	for(u32 i = 0; i < d->node_count; ++i) {
+		if(d->nodes[i].alive && strcmp(d->nodes[i].key, key) == 0) return (s32)i;
+	}
+	return -1;
+}
+
+internal s32 diagram_find_node_by_id(Diagram *d, u32 id)
+{
+	if(!id) return -1;
+	for(u32 i = 0; i < d->node_count; ++i) {
+		if(d->nodes[i].alive && d->nodes[i].id == id) return (s32)i;
+	}
+	return -1;
+}
+
+internal b32 diagram_is_descendant(Diagram *d, s32 node_index, s32 ancestor)
+{
+	s32 cur = node_index;
+	for(u32 guard = 0; cur >= 0 && cur < (s32)d->node_count && guard < 32; ++guard) {
+		if(cur == ancestor) return true;
+		cur = d->nodes[cur].parent;
+	}
+	return false;
+}
+
+//- mutations
+
+internal s32 diagram_add_node(Diagram *d, NodeKind kind, const char *name, f32 x, f32 y)
+{
+	s32 slot = -1;
+	for(u32 i = 0; i < d->node_count; ++i) {
+		if(!d->nodes[i].alive) { slot = (s32)i; break; }
+	}
+	if(slot < 0) {
+		if(d->node_count >= d->node_cap) return -1;
+		slot = (s32)(d->node_count++);
+	}
+	DiagramNode *n = &d->nodes[slot];
+	MemSetZero(n, sizeof(*n));
+	n->alive         = true;
+	n->id            = d->next_id++;
+	n->kind          = (u32)kind;
+	n->border_style  = (kind == NODE_MODULE) ? BORDER_DASHED : ((kind == NODE_INTERFACE) ? BORDER_DASHED : BORDER_SOLID);
+	n->parent        = -1;
+	n->x             = x;
+	n->y             = y;
+	n->w             = (kind == NODE_MODULE) ? 320.0f : ((kind == NODE_STATE) ? 160.0f : 220.0f);
+	n->h             = (kind == NODE_MODULE) ? 220.0f : 64.0f;
+	n->first_section = -1;
+	n->last_section  = -1;
+	snprintf(n->name, sizeof(n->name), "%s", (name && name[0]) ? name : node_kind_name(kind));
+	diagram_make_key(d, n->key, sizeof(n->key), n->name, n->id);
+	++d->live_nodes;
+	d->dirty = true;
+	++d->version;
+	diagram_measure_node(d, slot);
+	return slot;
+}
+
+internal s32 diagram_add_section(Diagram *d, s32 node_index, const char *title)
+{
+	if(node_index < 0 || node_index >= (s32)d->node_count || !d->nodes[node_index].alive) return -1;
+	s32 slot = -1;
+	for(u32 i = 0; i < d->section_count; ++i) {
+		if(!d->sections[i].alive) { slot = (s32)i; break; }
+	}
+	if(slot < 0) {
+		if(d->section_count >= d->section_cap) return -1;
+		slot = (s32)(d->section_count++);
+	}
+	NodeSection *s = &d->sections[slot];
+	MemSetZero(s, sizeof(*s));
+	s->alive        = true;
+	s->node         = node_index;
+	s->next         = -1;
+	s->first_member = -1;
+	s->last_member  = -1;
+	snprintf(s->title, sizeof(s->title), "%s", (title && title[0]) ? title : "members");
+
+	DiagramNode *n = &d->nodes[node_index];
+	if(n->last_section >= 0) d->sections[n->last_section].next = slot;
+	else n->first_section = slot;
+	n->last_section = slot;
+	++n->section_count;
+	d->dirty = true;
+	++d->version;
+	diagram_measure_node(d, node_index);
+	return slot;
+}
+
+internal void diagram_delete_section(Diagram *d, s32 section_index)
+{
+	if(section_index < 0 || section_index >= (s32)d->section_count || !d->sections[section_index].alive) return;
+	NodeSection *s    = &d->sections[section_index];
+	s32          node = s->node;
+	for(s32 m = s->first_member; m >= 0;) {
+		s32 next = d->members[m].next;
+		d->members[m].alive = false;
+		m = next;
+	}
+	if(node >= 0 && node < (s32)d->node_count && d->nodes[node].alive) {
+		DiagramNode *n    = &d->nodes[node];
+		s32          prev = -1;
+		for(s32 cur = n->first_section; cur >= 0; cur = d->sections[cur].next) {
+			if(cur == section_index) {
+				if(prev >= 0) d->sections[prev].next = s->next;
+				else n->first_section = s->next;
+				if(n->last_section == section_index) n->last_section = prev;
+				if(n->section_count > 0) --n->section_count;
+				break;
+			}
+			prev = cur;
+		}
+		diagram_measure_node(d, node);
+	}
+	s->alive = false;
+	d->dirty = true;
+	++d->version;
+}
+
+internal s32 diagram_add_member(Diagram *d, s32 section_index, char vis, const char *name, const char *type, const char *badge)
+{
+	if(section_index < 0 || section_index >= (s32)d->section_count || !d->sections[section_index].alive) return -1;
+	s32 slot = -1;
+	for(u32 i = 0; i < d->member_count; ++i) {
+		if(!d->members[i].alive) { slot = (s32)i; break; }
+	}
+	if(slot < 0) {
+		if(d->member_count >= d->member_cap) return -1;
+		slot = (s32)(d->member_count++);
+	}
+	NodeMember *m = &d->members[slot];
+	MemSetZero(m, sizeof(*m));
+	m->alive      = true;
+	m->section    = section_index;
+	m->next       = -1;
+	m->visibility = vis;
+	if(name) snprintf(m->name, sizeof(m->name), "%s", name);
+	if(type) snprintf(m->type, sizeof(m->type), "%s", type);
+	if(badge) snprintf(m->badge, sizeof(m->badge), "%s", badge);
+
+	NodeSection *s = &d->sections[section_index];
+	if(s->last_member >= 0) d->members[s->last_member].next = slot;
+	else s->first_member = slot;
+	s->last_member = slot;
+	++s->member_count;
+	d->dirty = true;
+	++d->version;
+	diagram_measure_node(d, s->node);
+	return slot;
+}
+
+internal void diagram_delete_member(Diagram *d, s32 member_index)
+{
+	if(member_index < 0 || member_index >= (s32)d->member_count || !d->members[member_index].alive) return;
+	NodeMember *m   = &d->members[member_index];
+	s32         sec = m->section;
+	// unpin any edge attached to this member
+	for(u32 e = 0; e < d->edge_count; ++e) {
+		if(!d->edges[e].alive) continue;
+		if(d->edges[e].src_member == member_index) d->edges[e].src_member = -1;
+		if(d->edges[e].dst_member == member_index) d->edges[e].dst_member = -1;
+	}
+	if(sec >= 0 && sec < (s32)d->section_count && d->sections[sec].alive) {
+		NodeSection *s    = &d->sections[sec];
+		s32          prev = -1;
+		for(s32 cur = s->first_member; cur >= 0; cur = d->members[cur].next) {
+			if(cur == member_index) {
+				if(prev >= 0) d->members[prev].next = m->next;
+				else s->first_member = m->next;
+				if(s->last_member == member_index) s->last_member = prev;
+				if(s->member_count > 0) --s->member_count;
+				break;
+			}
+			prev = cur;
+		}
+		diagram_measure_node(d, s->node);
+	}
+	m->alive = false;
+	d->dirty = true;
+	++d->version;
+}
+
+internal void diagram_delete_edge(Diagram *d, s32 edge_index)
+{
+	if(edge_index < 0 || edge_index >= (s32)d->edge_count || !d->edges[edge_index].alive) return;
+	d->edges[edge_index].alive = false;
+	if(d->live_edges > 0) --d->live_edges;
+	d->dirty = true;
+	++d->version;
+}
+
+internal void diagram_delete_node(Diagram *d, s32 node_index)
+{
+	if(node_index < 0 || node_index >= (s32)d->node_count || !d->nodes[node_index].alive) return;
+	DiagramNode *n = &d->nodes[node_index];
+	// reparent children to this node's parent
+	for(u32 i = 0; i < d->node_count; ++i) {
+		if(d->nodes[i].alive && d->nodes[i].parent == node_index) {
+			d->nodes[i].parent = n->parent;
+		}
+	}
+	// delete connected edges
+	for(u32 e = 0; e < d->edge_count; ++e) {
+		if(d->edges[e].alive && (d->edges[e].src == node_index || d->edges[e].dst == node_index)) {
+			diagram_delete_edge(d, (s32)e);
+		}
+	}
+	// delete sections and members
+	for(s32 s = n->first_section; s >= 0;) {
+		s32 next = d->sections[s].next;
+		for(s32 m = d->sections[s].first_member; m >= 0;) {
+			s32 mnext = d->members[m].next;
+			d->members[m].alive = false;
+			m = mnext;
+		}
+		d->sections[s].alive = false;
+		s = next;
+	}
+	n->alive = false;
+	if(d->live_nodes > 0) --d->live_nodes;
+	d->dirty = true;
+	++d->version;
+}
+
+internal s32 diagram_duplicate_node(Diagram *d, s32 node_index, f32 dx, f32 dy)
+{
+	if(node_index < 0 || node_index >= (s32)d->node_count || !d->nodes[node_index].alive) return -1;
+	DiagramNode src = d->nodes[node_index];
+	s32 copy = diagram_add_node(d, (NodeKind)src.kind, src.name, src.x + dx, src.y + dy);
+	if(copy < 0) return -1;
+	DiagramNode *dst = &d->nodes[copy];
+	dst->border_style = src.border_style;
+	dst->parent       = src.parent;
+	dst->collapsed    = src.collapsed;
+	dst->color        = src.color;
+	dst->manual_size  = src.manual_size;
+	dst->w            = src.w;
+	dst->h            = src.h;
+	MemCpy(dst->stereotype, src.stereotype, sizeof(dst->stereotype));
+	MemCpy(dst->tag, src.tag, sizeof(dst->tag));
+	MemCpy(dst->note, src.note, sizeof(dst->note));
+
+	for(s32 s = src.first_section; s >= 0; s = d->sections[s].next) {
+		NodeSection sec = d->sections[s];
+		s32 new_s = diagram_add_section(d, copy, sec.title);
+		if(new_s < 0) continue;
+		d->sections[new_s].collapsed = sec.collapsed;
+		for(s32 m = sec.first_member; m >= 0; m = d->members[m].next) {
+			NodeMember mem = d->members[m];
+			diagram_add_member(d, new_s, mem.visibility, mem.name, mem.type, mem.badge);
+		}
+	}
+	diagram_measure_node(d, copy);
+	return copy;
+}
+
+internal s32 diagram_add_edge(Diagram *d, s32 src, s32 dst, EdgeKind kind, const char *label)
+{
+	if(src < 0 || src >= (s32)d->node_count || !d->nodes[src].alive) return -1;
+	if(dst < 0 || dst >= (s32)d->node_count || !d->nodes[dst].alive) return -1;
+	s32 slot = -1;
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		if(!d->edges[i].alive) { slot = (s32)i; break; }
+	}
+	if(slot < 0) {
+		if(d->edge_count >= d->edge_cap) return -1;
+		slot = (s32)(d->edge_count++);
+	}
+	DiagramEdge *e = &d->edges[slot];
+	MemSetZero(e, sizeof(*e));
+	e->alive      = true;
+	e->id         = d->next_id++;
+	e->src        = src;
+	e->dst        = dst;
+	e->kind       = (u32)kind;
+	e->routing    = ROUTE_AUTO;
+	e->src_port   = PORT_AUTO;
+	e->dst_port   = PORT_AUTO;
+	e->src_member = -1;
+	e->dst_member = -1;
+	if(label) snprintf(e->label, sizeof(e->label), "%s", label);
+	++d->live_edges;
+	d->dirty = true;
+	++d->version;
+	return slot;
+}
+
+internal void diagram_set_parent(Diagram *d, s32 child, s32 parent)
+{
+	if(child < 0 || child >= (s32)d->node_count || !d->nodes[child].alive) return;
+	if(parent == child) return;
+	if(parent >= 0 && (parent >= (s32)d->node_count || !d->nodes[parent].alive || diagram_is_descendant(d, parent, child))) return;
+	d->nodes[child].parent = parent;
+	d->dirty = true;
+	++d->version;
+}
+
+internal void diagram_move_node(Diagram *d, s32 node_index, f32 dx, f32 dy)
+{
+	if(node_index < 0 || node_index >= (s32)d->node_count || !d->nodes[node_index].alive) return;
+	d->nodes[node_index].x += dx;
+	d->nodes[node_index].y += dy;
+	if(d->nodes[node_index].kind == NODE_MODULE) {
+		for(u32 i = 0; i < d->node_count; ++i) {
+			if(d->nodes[i].alive && d->nodes[i].parent == node_index) {
+				diagram_move_node(d, (s32)i, dx, dy);
+			}
+		}
+	}
+	d->dirty = true;
+}
+
+//- selection & filtering
+
+internal void diagram_clear_selection(Diagram *d)
+{
+	for(u32 i = 0; i < d->node_count; ++i) d->nodes[i].selected = false;
+	for(u32 i = 0; i < d->edge_count; ++i) d->edges[i].selected = false;
+}
+
+internal u32 diagram_selected_node_count(Diagram *d)
+{
+	u32 count = 0;
+	for(u32 i = 0; i < d->node_count; ++i) if(d->nodes[i].alive && d->nodes[i].selected) ++count;
+	return count;
+}
+
+internal u32 diagram_selected_edge_count(Diagram *d)
+{
+	u32 count = 0;
+	for(u32 i = 0; i < d->edge_count; ++i) if(d->edges[i].alive && d->edges[i].selected) ++count;
+	return count;
+}
+
+internal s32 diagram_find_or_add_tag(Diagram *d, const char *name)
+{
+	if(!name || !name[0]) return -1;
+	for(u32 i = 0; i < d->tag_count; ++i) {
+		if(strcmp(d->tags[i].name, name) == 0) return (s32)i;
+	}
+	if(d->tag_count >= DIAGRAM_MAX_TAGS) return -1;
+	s32 slot = (s32)(d->tag_count++);
+	MemSetZero(&d->tags[slot], sizeof(TagState));
+	snprintf(d->tags[slot].name, sizeof(d->tags[slot].name), "%s", name);
+	return slot;
+}
+
+internal void diagram_rebuild_tags(Diagram *d)
+{
+	// preserve hidden/dimmed flags for existing tags
+	for(u32 i = 0; i < d->tag_count; ++i) {
+		d->tags[i].node_count = 0;
+		d->tags[i].edge_count = 0;
+	}
+	for(u32 i = 0; i < d->node_count; ++i) {
+		if(!d->nodes[i].alive || !d->nodes[i].tag[0]) continue;
+		s32 t = diagram_find_or_add_tag(d, d->nodes[i].tag);
+		if(t >= 0) ++d->tags[t].node_count;
+	}
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		if(!d->edges[i].alive || !d->edges[i].tag[0]) continue;
+		s32 t = diagram_find_or_add_tag(d, d->edges[i].tag);
+		if(t >= 0) ++d->tags[t].edge_count;
+	}
+}
+
+internal b32 diagram_tag_hidden(Diagram *d, const char *tag)
+{
+	if(!tag || !tag[0]) return false;
+	for(u32 i = 0; i < d->tag_count; ++i) {
+		if(strcmp(d->tags[i].name, tag) == 0) return d->tags[i].hidden;
+	}
+	return false;
+}
+
+internal b32 diagram_tag_dimmed(Diagram *d, const char *tag)
+{
+	if(!tag || !tag[0]) return false;
+	for(u32 i = 0; i < d->tag_count; ++i) {
+		if(strcmp(d->tags[i].name, tag) == 0) return d->tags[i].dimmed;
+	}
+	return false;
+}
+
+internal b32 diagram_node_hidden(Diagram *d, s32 node_index)
+{
+	if(node_index < 0 || node_index >= (s32)d->node_count || !d->nodes[node_index].alive) return true;
+	DiagramNode *n = &d->nodes[node_index];
+	if(diagram_tag_hidden(d, n->tag)) return true;
+	// hide children of collapsed containers
+	s32 p = n->parent;
+	for(u32 guard = 0; p >= 0 && p < (s32)d->node_count && guard < 16; ++guard) {
+		if(!d->nodes[p].alive) break;
+		if(d->nodes[p].collapsed || diagram_tag_hidden(d, d->nodes[p].tag)) return true;
+		p = d->nodes[p].parent;
+	}
+	return false;
+}
+
+internal b32 diagram_edge_hidden(Diagram *d, s32 edge_index)
+{
+	if(edge_index < 0 || edge_index >= (s32)d->edge_count || !d->edges[edge_index].alive) return true;
+	DiagramEdge *e = &d->edges[edge_index];
+	if(diagram_tag_hidden(d, e->tag)) return true;
+	return diagram_node_hidden(d, e->src) || diagram_node_hidden(d, e->dst);
+}
+
+internal b32 diagram_node_in_focus(Diagram *d, s32 node_index, s32 focus_node)
+{
+	if(!d->focus_mode || focus_node < 0 || focus_node >= (s32)d->node_count || !d->nodes[focus_node].alive) return true;
+	if(node_index == focus_node) return true;
+	// direct container/child relationship
+	if(diagram_is_descendant(d, node_index, focus_node) || diagram_is_descendant(d, focus_node, node_index)) return true;
+	// 1-hop neighbor check
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		DiagramEdge *e = &d->edges[i];
+		if(!e->alive) continue;
+		if((e->src == focus_node && e->dst == node_index) || (e->dst == focus_node && e->src == node_index)) return true;
+	}
+	if(d->focus_hops <= 1) return false;
+	// 2-hop neighbor check
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		DiagramEdge *e = &d->edges[i];
+		if(!e->alive) continue;
+		s32 mid = -1;
+		if(e->src == focus_node) mid = e->dst;
+		else if(e->dst == focus_node) mid = e->src;
+		if(mid < 0) continue;
+		for(u32 j = 0; j < d->edge_count; ++j) {
+			DiagramEdge *e2 = &d->edges[j];
+			if(!e2->alive) continue;
+			if((e2->src == mid && e2->dst == node_index) || (e2->dst == mid && e2->src == node_index)) return true;
+		}
+	}
+	return false;
+}
+
+//- auto-sizing
+
+internal void diagram_measure_node(Diagram *d, s32 node_index)
+{
+	if(node_index < 0 || node_index >= (s32)d->node_count || !d->nodes[node_index].alive) return;
+	DiagramNode *n = &d->nodes[node_index];
+
+	f32 header_h = n->stereotype[0] ? 44.0f : 32.0f;
+	if(n->kind == NODE_MODULE) header_h = 30.0f;
+	if(n->kind == NODE_STATE)  header_h = n->stereotype[0] ? 42.0f : 34.0f;
+	n->header_h = header_h;
+
+	f32 char_w = 7.4f;
+	f32 min_w  = (n->kind == NODE_STATE) ? 148.0f : 196.0f;
+	f32 title_w = (f32)strlen(n->name) * 8.2f + (f32)strlen(node_kind_badge(n->kind)) * 7.0f + 46.0f;
+	if(n->stereotype[0]) {
+		f32 st_w = (f32)strlen(n->stereotype) * 7.0f + 36.0f;
+		title_w  = Max(title_w, st_w);
+	}
+	f32 w = Max(min_w, title_w);
+	f32 h = header_h;
+
+	if(!n->collapsed) {
+		if(n->note[0]) {
+			h += 24.0f;
+			w = Max(w, Min((f32)strlen(n->note) * 6.8f + 24.0f, 360.0f));
+		}
+		for(s32 s = n->first_section; s >= 0; s = d->sections[s].next) {
+			NodeSection *sec = &d->sections[s];
+			h += 20.0f; // section header bar
+			w = Max(w, (f32)strlen(sec->title) * 6.8f + 44.0f);
+			if(!sec->collapsed) {
+				for(s32 m = sec->first_member; m >= 0; m = d->members[m].next) {
+					NodeMember *mem = &d->members[m];
+					h += 20.0f;
+					f32 mw = 28.0f + (f32)strlen(mem->name) * char_w;
+					if(mem->type[0])  mw += 16.0f + (f32)strlen(mem->type) * char_w;
+					if(mem->badge[0]) mw += 18.0f + (f32)strlen(mem->badge) * 6.6f;
+					w = Max(w, mw);
+				}
+				h += 4.0f;
+			}
+		}
+		if(n->section_count > 0 || n->note[0]) h += 4.0f;
+	}
+
+	w = Clamp(w, min_w, 460.0f);
+	n->min_w = w;
+	n->min_h = h;
+	if(!n->manual_size && n->kind != NODE_MODULE) {
+		n->w = w;
+		n->h = h;
+	} else {
+		n->w = Max(n->w, w);
+		n->h = Max(n->h, h);
+	}
+}
+
+internal void diagram_measure_all(Diagram *d)
+{
+	for(u32 i = 0; i < d->node_count; ++i) {
+		if(d->nodes[i].alive) diagram_measure_node(d, (s32)i);
+	}
+}
+
+internal void diagram_fit_containers(Diagram *d)
+{
+	// NOTE: two passes handle nested containers cleanly (inner fits first, then outer)
+	for(u32 pass = 0; pass < 3; ++pass) {
+		for(u32 i = 0; i < d->node_count; ++i) {
+			DiagramNode *c = &d->nodes[i];
+			if(!c->alive || c->kind != NODE_MODULE || c->collapsed) continue;
+			f32 x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+			u32 children = 0;
+			for(u32 j = 0; j < d->node_count; ++j) {
+				DiagramNode *ch = &d->nodes[j];
+				if(!ch->alive || ch->parent != (s32)i) continue;
+				x0 = Min(x0, ch->x);
+				y0 = Min(y0, ch->y);
+				x1 = Max(x1, ch->x + ch->w);
+				y1 = Max(y1, ch->y + ch->h);
+				++children;
+			}
+			if(children > 0) {
+				f32 pad_x = 24.0f;
+				f32 pad_top = c->header_h + 18.0f;
+				f32 pad_bot = 22.0f;
+				c->x = x0 - pad_x;
+				c->y = y0 - pad_top;
+				c->w = Max(c->min_w, (x1 - x0) + pad_x * 2.0f);
+				c->h = Max(c->min_h, (y1 - y0) + pad_top + pad_bot);
+			}
+		}
+	}
+}
+
+//- undo / redo
+
+internal void diagram_capture_snapshot(Diagram *d, u32 slot)
+{
+	Arena *a = d->undo_arenas[slot];
+	arena_clear(a);
+	DiagramSnapshot *s = &d->undo_ring[slot];
+	s->node_count    = d->node_count;
+	s->edge_count    = d->edge_count;
+	s->section_count = d->section_count;
+	s->member_count  = d->member_count;
+	s->next_id       = d->next_id;
+	s->nodes         = s->node_count ? PushArray(a, DiagramNode, s->node_count) : NULL;
+	s->edges         = s->edge_count ? PushArray(a, DiagramEdge, s->edge_count) : NULL;
+	s->sections      = s->section_count ? PushArray(a, NodeSection, s->section_count) : NULL;
+	s->members       = s->member_count ? PushArray(a, NodeMember, s->member_count) : NULL;
+	if(s->node_count)    MemCpy(s->nodes, d->nodes, sizeof(DiagramNode) * s->node_count);
+	if(s->edge_count)    MemCpy(s->edges, d->edges, sizeof(DiagramEdge) * s->edge_count);
+	if(s->section_count) MemCpy(s->sections, d->sections, sizeof(NodeSection) * s->section_count);
+	if(s->member_count)  MemCpy(s->members, d->members, sizeof(NodeMember) * s->member_count);
+}
+
+internal void diagram_restore_snapshot(Diagram *d, DiagramSnapshot *s)
+{
+	if(d->node_count)    MemSetZero(d->nodes, sizeof(DiagramNode) * d->node_count);
+	if(d->edge_count)    MemSetZero(d->edges, sizeof(DiagramEdge) * d->edge_count);
+	if(d->section_count) MemSetZero(d->sections, sizeof(NodeSection) * d->section_count);
+	if(d->member_count)  MemSetZero(d->members, sizeof(NodeMember) * d->member_count);
+
+	d->node_count    = Min(s->node_count, d->node_cap);
+	d->edge_count    = Min(s->edge_count, d->edge_cap);
+	d->section_count = Min(s->section_count, d->section_cap);
+	d->member_count  = Min(s->member_count, d->member_cap);
+	d->next_id       = s->next_id;
+	if(d->node_count && s->nodes)       MemCpy(d->nodes, s->nodes, sizeof(DiagramNode) * d->node_count);
+	if(d->edge_count && s->edges)       MemCpy(d->edges, s->edges, sizeof(DiagramEdge) * d->edge_count);
+	if(d->section_count && s->sections) MemCpy(d->sections, s->sections, sizeof(NodeSection) * d->section_count);
+	if(d->member_count && s->members)   MemCpy(d->members, s->members, sizeof(NodeMember) * d->member_count);
+
+	d->live_nodes = 0;
+	d->live_edges = 0;
+	for(u32 i = 0; i < d->node_count; ++i) d->live_nodes += (d->nodes[i].alive != 0);
+	for(u32 i = 0; i < d->edge_count; ++i) d->live_edges += (d->edges[i].alive != 0);
+	diagram_rebuild_tags(d);
+	++d->version;
+}
+
+internal void diagram_push_undo(Diagram *d)
+{
+	diagram_capture_snapshot(d, d->undo_head);
+	d->undo_head  = (d->undo_head + 1) % DIAGRAM_UNDO_LEVELS;
+	if(d->undo_count < DIAGRAM_UNDO_LEVELS - 1) ++d->undo_count;
+	d->redo_count = 0;
+}
+
+internal b32 diagram_undo(Diagram *d)
+{
+	if(d->undo_count == 0) return false;
+	// save current state at head for redo
+	diagram_capture_snapshot(d, d->undo_head);
+	d->undo_head = (d->undo_head + DIAGRAM_UNDO_LEVELS - 1) % DIAGRAM_UNDO_LEVELS;
+	--d->undo_count;
+	++d->redo_count;
+	diagram_restore_snapshot(d, &d->undo_ring[d->undo_head]);
+	return true;
+}
+
+internal b32 diagram_redo(Diagram *d)
+{
+	if(d->redo_count == 0) return false;
+	d->undo_head = (d->undo_head + 1) % DIAGRAM_UNDO_LEVELS;
+	++d->undo_count;
+	--d->redo_count;
+	diagram_restore_snapshot(d, &d->undo_ring[d->undo_head]);
+	return true;
+}

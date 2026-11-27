@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Design-It
+GenericName=Software Architecture & UML Diagram Maker
+Comment=Fast Vulkan-accelerated software structure and UML diagram editor
+Exec=design-it %f
+Icon=design-it
+Terminal=false
+Categories=Development;Graphics;Engineering;
+Keywords=diagram;uml;architecture;struct;class;graph;design;vulkan;
+StartupWMClass=design-it
+Actions=overlay;
+
+[Desktop Action overlay]
+Name=Open as an Overlay (layer shell)
+Exec=design-it --layer
