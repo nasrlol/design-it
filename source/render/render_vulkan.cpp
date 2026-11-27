@@ -632,7 +632,13 @@ internal b32 vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 w
 	// srgb, like every other desktop toolkit, so text weight matches what you'd expect.
 	VkSurfaceFormatKHR formats[32];
 	u32                format_count = ArrayCount(formats);
-	VkCheck(vkGetPhysicalDeviceSurfaceFormatsKHR(renderer->gpu, renderer->surface, &format_count, formats));
+	// NOTE: VK_INCOMPLETE is fine, MoltenVK offers more than 32 formats and the first 32 hold the
+	// plain 8 bit ones we look for
+	VkResult format_result = vkGetPhysicalDeviceSurfaceFormatsKHR(renderer->gpu, renderer->surface, &format_count, formats);
+	if(format_result != VK_SUCCESS && format_result != VK_INCOMPLETE) {
+		Log("vkGetPhysicalDeviceSurfaceFormatsKHR failed: %d", format_result);
+		return false;
+	}
 	renderer->format      = formats[0].format;
 	renderer->color_space = formats[0].colorSpace;
 	for(u32 index = 0; index < format_count; ++index) {

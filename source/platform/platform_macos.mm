@@ -22,6 +22,9 @@
 #undef Nil
 #pragma pop_macro("Nil")
 
+// NOTE: platform.h only needs cstring from base_string.h, which drags in the arena api
+typedef char *cstring;
+
 #include "platform.h"
 #include "platform_keysyms.h"
 #define PLATFORM_MACOS_IMPLEMENTATION

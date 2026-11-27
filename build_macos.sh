@@ -16,7 +16,7 @@
 #     (brew install molten-vk), fine for development
 #
 # knobs: DEBUG (1), HOT_RELOAD (= DEBUG), ARCHS (debug: this mac, release: "arm64 x86_64"),
-# MACOS_MIN (11.0), BUILD_DIR, WERROR (1)
+# MACOS_MIN (12.0, what MoltenVK 1.4 is built for), BUILD_DIR, WERROR (1)
 set -e
 cd "$(dirname "$0")"
 
@@ -27,7 +27,7 @@ echo
 DEBUG=${DEBUG:-1}
 HOT_RELOAD=${HOT_RELOAD:-$DEBUG}
 WERROR=${WERROR:-1}
-MACOS_MIN=${MACOS_MIN:-11.0}
+MACOS_MIN=${MACOS_MIN:-12.0}
 if [ "$DEBUG" -eq 1 ]; then
 	BUILD_DIR=${BUILD_DIR:-build}
 	ARCHS=${ARCHS:-$(uname -m)}
@@ -75,7 +75,7 @@ fi
 if [ -n "$MOLTENVK_LIB" ] && [ -f "$MOLTENVK_LIB" ]; then
 	echo "MoltenVK: static ($MOLTENVK_LIB)"
 	CXXFLAGS+=" -DVK_STATIC_MOLTENVK=1"
-	LIBS+=" $MOLTENVK_LIB -lc++"
+	LIBS+=" $MOLTENVK_LIB" # NOTE: its c++ runtime comes from clang++ linking libc++ anyway
 else
 	echo "MoltenVK: loaded at runtime (no libMoltenVK.a found: set VULKAN_SDK or MOLTENVK_LIB for a single file build)"
 fi
@@ -124,7 +124,7 @@ if [ "$DEBUG" -eq 0 ]; then
 	echo "single file: ${BUILD_DIR}/${TARGET} ($(lipo -archs "${BUILD_DIR}/${TARGET}" 2>/dev/null))"
 	echo "app bundle:  ${APP}"
 	echo "dynamic libraries it needs (system only):"
-	otool -L "${BUILD_DIR}/${TARGET}" | tail -n +2 | awk '{print "  " $1}'
+	otool -arch "$(echo $ARCHS | cut -d" " -f1)" -L "${BUILD_DIR}/${TARGET}" | tail -n +2 | awk '{print "  " $1}'
 fi
 
 echo "==== BUILD SUCCESS ===="
