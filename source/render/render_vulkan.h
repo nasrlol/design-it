@@ -30,6 +30,7 @@ struct VulkanRenderer {
 	VkInstance               instance;
 	VkDebugUtilsMessengerEXT messenger;
 	VkSurfaceKHR             surface;
+	b32                      portability; // MoltenVK: VK_KHR_portability_subset device
 	VkPhysicalDevice         gpu;
 	VkDevice                 device;
 	VkQueue                  queue;
@@ -82,7 +83,7 @@ struct VulkanRenderer {
 	b32            atlas_ready;
 };
 
-internal b32  vk_init(VulkanRenderer *renderer, struct wl_display *display, struct wl_surface *surface, u32 width, u32 height);
+internal b32  vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 width, u32 height);
 internal void vk_resize(VulkanRenderer *renderer, u32 width, u32 height);
 internal DrawInstance *vk_frame_begin(VulkanRenderer *renderer); // waits for the frame slot, returns its mapped instance buffer
 internal b32  vk_render(VulkanRenderer *renderer, DrawList *list, FontSystem *fonts, u32 clear_rgba);

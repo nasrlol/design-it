@@ -1,6 +1,8 @@
 #ifndef PLATFORM_H
 #define PLATFORM_H
 
+#include "render_surface.h"
+
 //- window
 
 typedef enum PlatformAnchor {
@@ -48,6 +50,8 @@ struct PlatformKeyEvent {
 };
 
 #define PLATFORM_MAX_KEY_EVENTS 64
+#define PLATFORM_MAX_DROPS      8
+#define PLATFORM_DROP_PATH_SIZE 1024
 
 typedef struct PlatformInput PlatformInput;
 struct PlatformInput {
@@ -65,6 +69,13 @@ struct PlatformInput {
 	u32 mods;
 	b32 focused;
 	b32 changed; // any input or window event since the last pump, i.e. worth a redraw
+
+	// NOTE: files dropped onto the window this frame (wayland: text/uri-list, win32: WM_DROPFILES),
+	// utf-8 absolute paths. drop_x / drop_y is where they landed, logical pixels.
+	char drop_paths[PLATFORM_MAX_DROPS][PLATFORM_DROP_PATH_SIZE];
+	u32  drop_count;
+	f32  drop_x;
+	f32  drop_y;
 };
 
 typedef enum PlatformCursor {
@@ -77,6 +88,20 @@ typedef enum PlatformCursor {
 	PLATFORM_CURSOR_MOVE,
 	PLATFORM_CURSOR_RESIZE_NWSE,
 } PlatformCursor;
+
+// NOTE: live resize. win32 and cocoa run a modal loop while the user drags the window edge, our
+// main loop is blocked inside the pump for the whole drag. the platform calls this from inside
+// that loop so the app can draw a frame at the new size. NULL = no live redraw.
+typedef void PlatformRefreshProc(void *user);
+
+// NOTE: every backend implements these with the same names:
+//   platform_show_error(title, message)   blocking message box (stderr where there is none),
+//                                         usable before a window exists
+//   PlatformWindowSurfaceSource(window)   VulkanSurfaceSource for vk_init
+//   PlatformWindowUiScale(window)         fractional part of the display scale the integer buffer
+//                                         scale can't express (150% = scale 1 * 1.5 or 2 * 0.75)
+//   PlatformWindowSetRefresh(window, proc, user)
+internal void platform_show_error(const char *title, const char *message);
 
 #define ButtonPressed(button)  ((button).ended_down && (button).half_transition_count > 0)
 #define ButtonReleased(button) (!(button).ended_down && (button).half_transition_count > 0)

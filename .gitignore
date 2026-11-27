@@ -5,3 +5,13 @@ build/
 *.svg
 *.dit
 state.bin
+
+# NOTE: a global ignore pattern "core" (meant for core dumps) would otherwise hide source/core
+!source/core/
+!source/core/**
+
+# windows / macos build outputs
+*.exe
+*.pdb
+*.dylib
+*.res

@@ -2,10 +2,11 @@
 #define BASE_CORE_H
 
 //- compiler definitions
-#if defined(_MSC_VER)
-#define COMPILER_MSVC 1
-#elif defined(__clang__)
+// NOTE: clang first, clang-cl and clang targeting msvc also define _MSC_VER
+#if defined(__clang__)
 #define COMPILER_CLANG 1
+#elif defined(_MSC_VER)
+#define COMPILER_MSVC 1
 #elif defined(__GNUC__)
 #define COMPILER_GCC 1
 #else

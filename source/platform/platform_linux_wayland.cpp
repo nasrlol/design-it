@@ -346,6 +346,126 @@ global_variable const struct zwlr_layer_surface_v1_listener wayland_layer_surfac
 	wayland_layer_surface_closed,
 };
 
+//- drag and drop
+// NOTE: only file drops: we accept text/uri-list, read it through a pipe on drop and turn the
+// file:// uris into paths for PlatformInput.drop_paths. selections (the clipboard) are ignored.
+
+#define WAYLAND_URI_LIST_MIME "text/uri-list"
+
+internal void wayland_data_offer_offer(void *data, struct wl_data_offer *offer, const char *mime_type)
+{
+	WaylandState *state = (WaylandState *)data;
+	if(offer == state->pending_offer && CstringIsMatch(mime_type, WAYLAND_URI_LIST_MIME)) {
+		state->pending_offer_uri = true;
+	}
+}
+
+internal void wayland_data_offer_source_actions(void *data, struct wl_data_offer *offer, u32 source_actions) {}
+internal void wayland_data_offer_action(void *data, struct wl_data_offer *offer, u32 dnd_action) {}
+
+global_variable const struct wl_data_offer_listener wayland_data_offer_listener = {
+	wayland_data_offer_offer,
+	wayland_data_offer_source_actions,
+	wayland_data_offer_action,
+};
+
+internal void wayland_data_device_data_offer(void *data, struct wl_data_device *device, struct wl_data_offer *offer)
+{
+	WaylandState *state      = (WaylandState *)data;
+	state->pending_offer     = offer;
+	state->pending_offer_uri = false;
+	wl_data_offer_add_listener(offer, &wayland_data_offer_listener, state);
+}
+
+internal void wayland_drag_offer_release(WaylandState *state)
+{
+	if(state->drag_offer) wl_data_offer_destroy(state->drag_offer);
+	if(state->pending_offer == state->drag_offer) state->pending_offer = NULL;
+	state->drag_offer     = NULL;
+	state->drag_offer_uri = false;
+}
+
+internal void wayland_data_device_enter(void *data, struct wl_data_device *device, u32 serial, struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer)
+{
+	WaylandState *state = (WaylandState *)data;
+	wayland_drag_offer_release(state);
+	state->drag_offer     = offer;
+	state->drag_offer_uri = offer && offer == state->pending_offer && state->pending_offer_uri;
+	state->drag_x         = (f32)wl_fixed_to_double(x);
+	state->drag_y         = (f32)wl_fixed_to_double(y);
+	if(!offer) return;
+	wl_data_offer_accept(offer, serial, state->drag_offer_uri ? WAYLAND_URI_LIST_MIME : NULL);
+	if(wl_data_offer_get_version(offer) >= 3) {
+		u32 action = state->drag_offer_uri ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+		wl_data_offer_set_actions(offer, action, action);
+	}
+}
+
+internal void wayland_data_device_leave(void *data, struct wl_data_device *device)
+{
+	wayland_drag_offer_release((WaylandState *)data);
+}
+
+internal void wayland_data_device_motion(void *data, struct wl_data_device *device, u32 time, wl_fixed_t x, wl_fixed_t y)
+{
+	WaylandState *state = (WaylandState *)data;
+	state->drag_x       = (f32)wl_fixed_to_double(x);
+	state->drag_y       = (f32)wl_fixed_to_double(y);
+}
+
+internal void wayland_data_device_drop(void *data, struct wl_data_device *device)
+{
+	WaylandState *state = (WaylandState *)data;
+	if(!state->drag_offer || !state->drag_offer_uri) {
+		wayland_drag_offer_release(state);
+		return;
+	}
+
+	int fds[2];
+	if(pipe2(fds, O_CLOEXEC) == 0) {
+		wl_data_offer_receive(state->drag_offer, WAYLAND_URI_LIST_MIME, fds[1]);
+		close(fds[1]);
+		wl_display_flush(state->display);
+
+		// NOTE: blocking read, the dragging client writes the list and closes its end
+		char text[PLATFORM_MAX_DROPS * PLATFORM_DROP_PATH_SIZE];
+		u64  size = 0;
+		for(;;) {
+			ssize_t got = read(fds[0], text + size, sizeof(text) - 1 - size);
+			if(got > 0) { size += (u64)got; if(size >= sizeof(text) - 1) break; continue; }
+			if(got < 0 && errno == EINTR) continue;
+			break;
+		}
+		close(fds[0]);
+		text[size] = 0;
+
+		linux_parse_uri_list(&state->input, text, size);
+		state->input.drop_x  = state->drag_x;
+		state->input.drop_y  = state->drag_y;
+		state->input.changed = true;
+	}
+	if(wl_data_offer_get_version(state->drag_offer) >= 3) wl_data_offer_finish(state->drag_offer);
+	wayland_drag_offer_release(state);
+}
+
+internal void wayland_data_device_selection(void *data, struct wl_data_device *device, struct wl_data_offer *offer)
+{
+	WaylandState *state = (WaylandState *)data;
+	if(offer && offer != state->drag_offer) {
+		if(state->pending_offer == offer) state->pending_offer = NULL;
+		wl_data_offer_destroy(offer);
+	}
+}
+
+global_variable const struct wl_data_device_listener wayland_data_device_listener = {
+	wayland_data_device_data_offer,
+	wayland_data_device_enter,
+	wayland_data_device_leave,
+	wayland_data_device_motion,
+	wayland_data_device_drop,
+	wayland_data_device_selection,
+};
+
 //- registry
 
 internal void wayland_registry_global(void *data, struct wl_registry *registry, u32 name, const char *interface, u32 version)
@@ -367,6 +487,8 @@ internal void wayland_registry_global(void *data, struct wl_registry *registry, 
 		wl_seat_add_listener(state->seat, &wayland_seat_listener, state);
 	} else if(CstringIsMatch(interface, zxdg_decoration_manager_v1_interface.name)) {
 		state->decoration_manager = (struct zxdg_decoration_manager_v1 *)wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, 1);
+	} else if(CstringIsMatch(interface, wl_data_device_manager_interface.name)) {
+		state->data_device_manager = (struct wl_data_device_manager *)wl_registry_bind(registry, name, &wl_data_device_manager_interface, Min(version, 3u));
 	} else if(CstringIsMatch(interface, wp_cursor_shape_manager_v1_interface.name)) {
 		state->cursor_shape_manager = (struct wp_cursor_shape_manager_v1 *)wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 1);
 	}
@@ -383,10 +505,9 @@ global_variable const struct wl_registry_listener wayland_registry_listener = {
 
 internal void wayland_update_opaque_region(WaylandState *state);
 
-internal PlatformWindow *wayland_window_open(Arena *arena, WindowParams params)
+internal b32 wayland_window_open(PlatformWindow *window, WindowParams params)
 {
-	PlatformWindow *window = PushStructZero(arena, PlatformWindow);
-	WaylandState   *state  = &window->wayland;
+	WaylandState *state = &window->wayland;
 
 	state->width       = params.width ? params.width : 960;
 	state->height      = params.height ? params.height : 600;
@@ -397,8 +518,10 @@ internal PlatformWindow *wayland_window_open(Arena *arena, WindowParams params)
 
 	state->display = wl_display_connect(NULL);
 	if(!state->display) {
-		Log("failed to connect to the wayland display");
-		return NULL;
+		Log("no wayland display");
+		if(state->xkb_context) xkb_context_unref(state->xkb_context);
+		state->xkb_context = NULL;
+		return false;
 	}
 
 	// NOTE: first roundtrip binds the globals, the second delivers the seat capabilities
@@ -409,7 +532,12 @@ internal PlatformWindow *wayland_window_open(Arena *arena, WindowParams params)
 
 	if(!state->compositor) {
 		Log("compositor has no wl_compositor");
-		return NULL;
+		return false;
+	}
+
+	if(state->data_device_manager && state->seat) {
+		state->data_device = wl_data_device_manager_get_data_device(state->data_device_manager, state->seat);
+		wl_data_device_add_listener(state->data_device, &wayland_data_device_listener, state);
 	}
 
 	state->surface = wl_compositor_create_surface(state->compositor);
@@ -435,7 +563,7 @@ internal PlatformWindow *wayland_window_open(Arena *arena, WindowParams params)
 	} else {
 		if(!state->xdg_wm_base) {
 			Log("compositor has no xdg_wm_base");
-			return NULL;
+			return false;
 		}
 		state->xdg_surface = xdg_wm_base_get_xdg_surface(state->xdg_wm_base, state->surface);
 		xdg_surface_add_listener(state->xdg_surface, &wayland_xdg_surface_listener, state);
@@ -459,12 +587,12 @@ internal PlatformWindow *wayland_window_open(Arena *arena, WindowParams params)
 	while(!state->configured && !state->should_close) {
 		if(wl_display_dispatch(state->display) == -1) {
 			Log("wayland connection lost before the first configure");
-			return NULL;
+			return false;
 		}
 	}
 	state->resized = false;
 	wayland_update_opaque_region(state);
-	return window;
+	return true;
 }
 
 internal b32 wayland_window_pump(PlatformWindow *window, PlatformInput *input, s64 timeout_ns, int *extra_fds, u32 extra_count, u32 *ready_mask)
@@ -544,6 +672,7 @@ internal b32 wayland_window_pump(PlatformWindow *window, PlatformInput *input, s
 	state->input.text_size = 0;
 	state->input.scroll_x  = 0;
 	state->input.scroll_y  = 0;
+	state->input.drop_count = 0;
 	state->input.changed   = false;
 
 	return !state->should_close;
@@ -666,6 +795,11 @@ internal void wayland_window_close(PlatformWindow *window)
 {
 	WaylandState *state = &window->wayland;
 	wayland_window_cancel_frame(window);
+	wayland_drag_offer_release(state);
+	if(state->data_device) {
+		if(wl_data_device_get_version(state->data_device) >= 2) wl_data_device_release(state->data_device);
+		else wl_data_device_destroy(state->data_device);
+	}
 	if(state->decoration)    zxdg_toplevel_decoration_v1_destroy(state->decoration);
 	if(state->layer_surface) zwlr_layer_surface_v1_destroy(state->layer_surface);
 	if(state->xdg_toplevel)  xdg_toplevel_destroy(state->xdg_toplevel);

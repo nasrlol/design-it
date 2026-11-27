@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- NOTE: the release .app (build_macos.sh). declares .dit / .dit.txt so finder offers
+     "open with design-it" and the dock icon accepts dropped diagrams and folders. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>          <string>design-it</string>
+	<key>CFBundleIdentifier</key>          <string>dev.design-it.app</string>
+	<key>CFBundleName</key>                <string>design-it</string>
+	<key>CFBundleDisplayName</key>         <string>design-it</string>
+	<key>CFBundlePackageType</key>         <string>APPL</string>
+	<key>CFBundleShortVersionString</key>  <string>1.0</string>
+	<key>CFBundleVersion</key>             <string>1</string>
+	<key>LSMinimumSystemVersion</key>      <string>11.0</string>
+	<key>NSHighResolutionCapable</key>     <true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key> <true/>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>        <string>design-it diagram</string>
+			<key>CFBundleTypeRole</key>        <string>Editor</string>
+			<key>LSHandlerRank</key>           <string>Owner</string>
+			<key>CFBundleTypeExtensions</key>  <array><string>dit</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>        <string>design-it diagram (text)</string>
+			<key>CFBundleTypeRole</key>        <string>Editor</string>
+			<key>LSHandlerRank</key>           <string>Alternate</string>
+			<key>LSItemContentTypes</key>      <array><string>public.plain-text</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>        <string>Source folder</string>
+			<key>CFBundleTypeRole</key>        <string>Viewer</string>
+			<key>LSHandlerRank</key>           <string>Alternate</string>
+			<key>LSItemContentTypes</key>      <array><string>public.folder</string></array>
+		</dict>
+	</array>
+</dict>
+</plist>

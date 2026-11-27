@@ -1,24 +1,38 @@
-#if 0
-internal Profile *x86_start_profile(Arena *arena, void (*callback)(), void *callback_arg)
+#if COMPILER_MSVC
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+
+internal inline u64 ReadCPUTimer(void)
 {
-	ScratchArena scratch = scratch_start(arena);
-	Unused(scratch);
-	u64 start_high, start_low, end_high, end_low;
-	
-	// GetCycles(start_high, start_low);
-	
-	Profile *p = PushStruct(arena, Profile);
-	p->start = start_high - start_low;
-	// callback(arg);
-	
-	// GetCycles(end_high, end_low);
-	p->end = end_high - end_low;
-	return p;
-	// do the logging inline
-	{
-		Log("log the profile or something");
-	}
-	scratch_end(&scratch);
+	return (u64)__rdtsc();
 }
 
+internal u64 base_os_monotonic_ns(void)
+{
+#if PLATFORM_WINDOWS
+	LARGE_INTEGER counter, frequency;
+	QueryPerformanceCounter(&counter);
+	QueryPerformanceFrequency(&frequency);
+	return (u64)((f64)counter.QuadPart * 1e9 / (f64)frequency.QuadPart);
+#else
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (u64)now.tv_sec * 1000000000ull + (u64)now.tv_nsec;
 #endif
+}
+
+internal u64 ReadCPUTimerFreq(void)
+{
+	// NOTE: count ticks over ~10ms of wall clock, once
+	local_persist u64 frequency = 0;
+	if(!frequency) {
+		u64 start_ns = base_os_monotonic_ns();
+		u64 start    = ReadCPUTimer();
+		while(base_os_monotonic_ns() - start_ns < 10000000ull) {}
+		u64 elapsed_ns = base_os_monotonic_ns() - start_ns;
+		frequency      = (u64)((f64)(ReadCPUTimer() - start) * 1e9 / (f64)elapsed_ns);
+	}
+	return frequency;
+}

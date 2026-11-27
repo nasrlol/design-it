@@ -399,54 +399,169 @@ internal b32 vk_has_layer(const char *name)
 	return false;
 }
 
-internal b32 vk_init(VulkanRenderer *renderer, struct wl_display *display, struct wl_surface *surface, u32 width, u32 height)
+internal b32 vk_has_instance_extension(VkExtensionProperties *extensions, u32 count, const char *name)
+{
+	for(u32 index = 0; index < count; ++index) if(strcmp(extensions[index].extensionName, name) == 0) return true;
+	return false;
+}
+
+internal b32 vk_device_has_extension(VkPhysicalDevice gpu, const char *name)
+{
+	VkExtensionProperties extensions[512];
+	u32                   count = ArrayCount(extensions);
+	if(vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, extensions) < 0) return false;
+	for(u32 index = 0; index < count; ++index) if(strcmp(extensions[index].extensionName, name) == 0) return true;
+	return false;
+}
+
+internal const char *vk_surface_extension(u32 kind)
+{
+	switch(kind) {
+#if PLATFORM_LINUX
+		case VK_SURFACE_SOURCE_WAYLAND: return VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
+		case VK_SURFACE_SOURCE_XLIB:    return VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+#elif PLATFORM_WINDOWS
+		case VK_SURFACE_SOURCE_WIN32:   return VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#elif PLATFORM_APPLE
+		case VK_SURFACE_SOURCE_METAL:   return VK_EXT_METAL_SURFACE_EXTENSION_NAME;
+#endif
+	}
+	return NULL;
+}
+
+internal VkResult vk_create_surface(VulkanRenderer *renderer, VulkanSurfaceSource source)
+{
+	switch(source.kind) {
+#if PLATFORM_LINUX
+		case VK_SURFACE_SOURCE_WAYLAND: {
+			if(!vkCreateWaylandSurfaceKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
+			VkWaylandSurfaceCreateInfoKHR info = {VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR};
+			info.display = (struct wl_display *)source.a;
+			info.surface = (struct wl_surface *)source.b;
+			return vkCreateWaylandSurfaceKHR(renderer->instance, &info, NULL, &renderer->surface);
+		}
+		case VK_SURFACE_SOURCE_XLIB: {
+			if(!vkCreateXlibSurfaceKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
+			VkXlibSurfaceCreateInfoKHR info = {VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR};
+			info.dpy    = (Display *)source.a;
+			info.window = (Window)(umm)source.b;
+			return vkCreateXlibSurfaceKHR(renderer->instance, &info, NULL, &renderer->surface);
+		}
+#elif PLATFORM_WINDOWS
+		case VK_SURFACE_SOURCE_WIN32: {
+			if(!vkCreateWin32SurfaceKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
+			VkWin32SurfaceCreateInfoKHR info = {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+			info.hinstance = (HINSTANCE)source.a;
+			info.hwnd      = (HWND)source.b;
+			return vkCreateWin32SurfaceKHR(renderer->instance, &info, NULL, &renderer->surface);
+		}
+#elif PLATFORM_APPLE
+		case VK_SURFACE_SOURCE_METAL: {
+			if(!vkCreateMetalSurfaceEXT) return VK_ERROR_EXTENSION_NOT_PRESENT;
+			VkMetalSurfaceCreateInfoEXT info = {VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
+			info.pLayer = (const CAMetalLayer *)source.a;
+			return vkCreateMetalSurfaceEXT(renderer->instance, &info, NULL, &renderer->surface);
+		}
+#endif
+	}
+	return VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
+// NOTE: 1.3 core, or 1.2 + the two extensions the renderer is built on (MoltenVK, older drivers)
+internal b32 vk_device_usable(VkPhysicalDevice gpu, u32 api_version, b32 *needs_khr)
+{
+	*needs_khr = false;
+	if(api_version >= VK_API_VERSION_1_3) return true;
+	if(api_version < VK_API_VERSION_1_2) return false;
+	*needs_khr = true;
+	return vk_device_has_extension(gpu, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) &&
+	       vk_device_has_extension(gpu, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+}
+
+internal b32 vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 width, u32 height)
 {
 	MemSetZero(renderer, sizeof(*renderer));
+	if(!vk_load_library()) {
+		Log("%s", vk_loader_error);
+		return false;
+	}
 
 	//- instance
-	const char *extensions[3] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
-	const char *validation    = "VK_LAYER_KHRONOS_validation";
-	b32         debug         = DEBUG && vk_has_layer(validation);
+	VkExtensionProperties available[256];
+	u32                   available_count = ArrayCount(available);
+	if(vkEnumerateInstanceExtensionProperties(NULL, &available_count, available) < 0) available_count = 0;
+
+	const char *surface_extension = vk_surface_extension(source.kind);
+	if(!surface_extension || !vk_has_instance_extension(available, available_count, surface_extension)) {
+		snprintf(vk_loader_error, sizeof(vk_loader_error), "The Vulkan driver can't present to this kind of window (%s missing).",
+		         surface_extension ? surface_extension : "surface extension");
+		Log("%s", vk_loader_error);
+		return false;
+	}
+
+	const char *extensions[8];
+	u32         extension_count = 0;
+	extensions[extension_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
+	extensions[extension_count++] = surface_extension;
+	const char *validation = "VK_LAYER_KHRONOS_validation";
+	b32         debug      = DEBUG && vk_has_layer(validation) && vk_has_instance_extension(available, available_count, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+	if(debug) extensions[extension_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+	// NOTE: MoltenVK through the loader only shows up when we say we can handle a portability device
+	b32 portability_enumeration = vk_has_instance_extension(available, available_count, "VK_KHR_portability_enumeration");
+	if(portability_enumeration) extensions[extension_count++] = "VK_KHR_portability_enumeration";
+	if(vk_has_instance_extension(available, available_count, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
+		extensions[extension_count++] = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+	}
 
 	VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
-	app.pApplicationName  = "mp3_player";
-	app.pEngineName       = "mp3_player";
+	app.pApplicationName  = "design-it";
+	app.pEngineName       = "design-it";
 	app.apiVersion        = VK_API_VERSION_1_3;
 
 	VkInstanceCreateInfo instance_info    = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 	instance_info.pApplicationInfo        = &app;
-	instance_info.enabledExtensionCount   = debug ? 3 : 2;
+	instance_info.enabledExtensionCount   = extension_count;
 	instance_info.ppEnabledExtensionNames = extensions;
 	instance_info.enabledLayerCount       = debug ? 1 : 0;
 	instance_info.ppEnabledLayerNames     = &validation;
-	VkCheck(vkCreateInstance(&instance_info, NULL, &renderer->instance));
+	if(portability_enumeration) instance_info.flags |= 0x00000001; // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+	VkResult instance_result = vkCreateInstance(&instance_info, NULL, &renderer->instance);
+	if(instance_result != VK_SUCCESS) {
+		snprintf(vk_loader_error, sizeof(vk_loader_error), "vkCreateInstance failed (%d). Is a Vulkan driver installed?", instance_result);
+		Log("%s", vk_loader_error);
+		return false;
+	}
+	if(!vk_load_instance(renderer->instance)) {
+		Log("%s", vk_loader_error);
+		return false;
+	}
 
-	if(debug) {
-		PFN_vkCreateDebugUtilsMessengerEXT create_messenger =
-			(PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(renderer->instance, "vkCreateDebugUtilsMessengerEXT");
+	if(debug && vkCreateDebugUtilsMessengerEXT) {
 		VkDebugUtilsMessengerCreateInfoEXT messenger = {VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
 		messenger.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
 		messenger.messageType     = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
 		messenger.pfnUserCallback = vk_debug_callback;
-		if(create_messenger) {
-			create_messenger(renderer->instance, &messenger, NULL, &renderer->messenger);
-		}
+		vkCreateDebugUtilsMessengerEXT(renderer->instance, &messenger, NULL, &renderer->messenger);
 	}
 
 	//- surface
-	VkWaylandSurfaceCreateInfoKHR surface_info = {VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR};
-	surface_info.display = display;
-	surface_info.surface = surface;
-	VkCheck(vkCreateWaylandSurfaceKHR(renderer->instance, &surface_info, NULL, &renderer->surface));
+	VkResult surface_result = vk_create_surface(renderer, source);
+	if(surface_result != VK_SUCCESS) {
+		snprintf(vk_loader_error, sizeof(vk_loader_error), "Could not create a Vulkan surface for the window (%d).", surface_result);
+		Log("%s", vk_loader_error);
+		return false;
+	}
 
-	//- physical device: first 1.3 device with a graphics queue that can present
+	//- physical device: first 1.3 (or 1.2 + extensions) device with a graphics queue that can present
 	VkPhysicalDevice gpus[8];
 	u32              gpu_count = ArrayCount(gpus);
 	VkCheck(vkEnumeratePhysicalDevices(renderer->instance, &gpu_count, gpus));
+	b32 needs_khr = false;
 	for(u32 gpu = 0; gpu < gpu_count && !renderer->gpu; ++gpu) {
 		VkPhysicalDeviceProperties properties;
 		vkGetPhysicalDeviceProperties(gpus[gpu], &properties);
-		if(properties.apiVersion < VK_API_VERSION_1_3) {
+		b32 khr = false;
+		if(!vk_device_usable(gpus[gpu], properties.apiVersion, &khr)) {
 			continue;
 		}
 		VkQueueFamilyProperties families[16];
@@ -458,13 +573,17 @@ internal b32 vk_init(VulkanRenderer *renderer, struct wl_display *display, struc
 			if((families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) {
 				renderer->gpu          = gpus[gpu];
 				renderer->queue_family = family;
-				Log("vulkan: %s", properties.deviceName);
+				needs_khr              = khr;
+				Log("vulkan: %s%s", properties.deviceName, khr ? " (1.2 + KHR dynamic rendering / sync2)" : "");
 				break;
 			}
 		}
 	}
 	if(!renderer->gpu) {
-		Log("no vulkan 1.3 device that can present to wayland");
+		snprintf(vk_loader_error, sizeof(vk_loader_error),
+		         "No GPU with Vulkan 1.3 (or 1.2 with dynamic rendering + synchronization2) can present to the window. "
+		         "Updating the graphics driver usually fixes this.");
+		Log("%s", vk_loader_error);
 		return false;
 	}
 	vkGetPhysicalDeviceMemoryProperties(renderer->gpu, &renderer->memory);
@@ -479,15 +598,34 @@ internal b32 vk_init(VulkanRenderer *renderer, struct wl_display *display, struc
 	VkPhysicalDeviceVulkan13Features features13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
 	features13.dynamicRendering = VK_TRUE;
 	features13.synchronization2 = VK_TRUE;
+	VkPhysicalDeviceSynchronization2FeaturesKHR sync2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+	sync2.synchronization2 = VK_TRUE;
+	VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamic_rendering = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+	dynamic_rendering.pNext            = &sync2;
+	dynamic_rendering.dynamicRendering = VK_TRUE;
 
-	const char        *device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+	const char *device_extensions[4];
+	u32         device_extension_count = 0;
+	device_extensions[device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+	if(needs_khr) {
+		device_extensions[device_extension_count++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+		device_extensions[device_extension_count++] = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME;
+	}
+	// NOTE: the spec requires enabling it when a (MoltenVK) device advertises it
+	renderer->portability = vk_device_has_extension(renderer->gpu, "VK_KHR_portability_subset");
+	if(renderer->portability) device_extensions[device_extension_count++] = "VK_KHR_portability_subset";
+
 	VkDeviceCreateInfo device_info         = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-	device_info.pNext                      = &features13;
+	device_info.pNext                      = needs_khr ? (void *)&dynamic_rendering : (void *)&features13;
 	device_info.queueCreateInfoCount       = 1;
 	device_info.pQueueCreateInfos          = &queue_info;
-	device_info.enabledExtensionCount      = ArrayCount(device_extensions);
+	device_info.enabledExtensionCount      = device_extension_count;
 	device_info.ppEnabledExtensionNames    = device_extensions;
 	VkCheck(vkCreateDevice(renderer->gpu, &device_info, NULL, &renderer->device));
+	if(!vk_load_device(renderer->device)) {
+		Log("%s", vk_loader_error);
+		return false;
+	}
 	vkGetDeviceQueue(renderer->device, renderer->queue_family, 0, &renderer->queue);
 
 	//- surface format: plain 8 bit unorm. the ui colors are authored in srgb and blended in
@@ -506,16 +644,20 @@ internal b32 vk_init(VulkanRenderer *renderer, struct wl_display *display, struc
 		}
 	}
 
-	// NOTE: pacing comes from wayland frame callbacks (see the platform layer), so prefer mailbox:
+	// NOTE: pacing comes from wayland frame callbacks (see the platform layer), so prefer mailbox there:
 	// present never blocks the ui thread. fifo is the always-available fallback.
 	{
 		VkPresentModeKHR modes[8];
 		u32              mode_count = ArrayCount(modes);
 		vkGetPhysicalDeviceSurfacePresentModesKHR(renderer->gpu, renderer->surface, &mode_count, modes);
 		renderer->present_mode = VK_PRESENT_MODE_FIFO_KHR;
+#if PLATFORM_LINUX
+		// NOTE: win32, x11 and macos have no frame callbacks, fifo is what paces us there
+		if(source.kind == VK_SURFACE_SOURCE_WAYLAND)
 		for(u32 index = 0; index < mode_count; ++index) {
 			if(modes[index] == VK_PRESENT_MODE_MAILBOX_KHR) renderer->present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
 		}
+#endif
 	}
 
 	if(!vk_create_swapchain(renderer, width, height)) {
@@ -607,10 +749,16 @@ internal b32 vk_render(VulkanRenderer *renderer, DrawList *list, FontSystem *fon
 	}
 
 	u32      image_index = 0;
-	VkResult acquire     = vkAcquireNextImageKHR(device, renderer->swapchain, UINT64_MAX, frame->acquired, VK_NULL_HANDLE, &image_index);
+	// NOTE: bounded wait. a window the compositor isn't showing (xwayland on another workspace,
+	// some win32 / macos occlusion cases) can hold every image back indefinitely under fifo; a
+	// timeout skips the frame and keeps the main loop (input, quitting) alive, the app retries.
+	VkResult acquire     = vkAcquireNextImageKHR(device, renderer->swapchain, 250000000ull, frame->acquired, VK_NULL_HANDLE, &image_index);
 	u64      t2          = time_now_ns();
 	if(acquire == VK_ERROR_OUT_OF_DATE_KHR) {
 		renderer->swapchain_dirty = true;
+		return false;
+	}
+	if(acquire == VK_TIMEOUT || acquire == VK_NOT_READY) {
 		return false;
 	}
 	if(acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
@@ -781,10 +929,8 @@ internal void vk_shutdown(VulkanRenderer *renderer)
 	vkDestroySwapchainKHR(device, renderer->swapchain, NULL);
 	vkDestroyDevice(device, NULL);
 	vkDestroySurfaceKHR(renderer->instance, renderer->surface, NULL);
-	if(renderer->messenger) {
-		PFN_vkDestroyDebugUtilsMessengerEXT destroy =
-			(PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(renderer->instance, "vkDestroyDebugUtilsMessengerEXT");
-		if(destroy) destroy(renderer->instance, renderer->messenger, NULL);
+	if(renderer->messenger && vkDestroyDebugUtilsMessengerEXT) {
+		vkDestroyDebugUtilsMessengerEXT(renderer->instance, renderer->messenger, NULL);
 	}
 	vkDestroyInstance(renderer->instance, NULL);
 }

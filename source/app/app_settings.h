@@ -60,7 +60,7 @@ struct FontChoice {
 	const char *path;
 };
 
-#define UI_FONT_CHOICES 20
+#define UI_FONT_CHOICES 24
 
 typedef struct Settings Settings;
 struct Settings {

@@ -63,7 +63,11 @@ internal void linux_log_with_args_nl(const char *format, ...);
 #define ReadSelf(arena) linux_read_self(arena)
 #define FileDelete(arena, path) linux_delete_file(arena, path)
 
+#if PLATFORM_LINUX
 #define LogBacktrace   signal(SIGSEGV, linux_sig_handler); signal(SIGTRAP, linux_sig_handler)
+#else
+#define LogBacktrace   ((void)0)
+#endif
 
 
 

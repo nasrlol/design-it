@@ -35,6 +35,54 @@ global_variable const char *ui_scheme_names[UI_SCHEME_COUNT] = {
 	"mono dark", "mono light", "amber", "green phosphor", "gruvbox", "nord", "solarized", "high contrast", "custom",
 };
 
+#if PLATFORM_WINDOWS
+// NOTE: same slots as the linux list where it matters: 0 sans, 2 semibold, 10 mono
+global_variable const FontChoice ui_fonts[] = {
+	{"Segoe UI", "%WINDIR%/Fonts/segoeui.ttf"},
+	{"Segoe UI Semilight", "%WINDIR%/Fonts/segoeuisl.ttf"},
+	{"Segoe UI Semibold", "%WINDIR%/Fonts/seguisb.ttf"},
+	{"Segoe UI Bold", "%WINDIR%/Fonts/segoeuib.ttf"},
+	{"Georgia", "%WINDIR%/Fonts/georgia.ttf"},
+	{"Arial", "%WINDIR%/Fonts/arial.ttf"},
+	{"Arial Bold", "%WINDIR%/Fonts/arialbd.ttf"},
+	{"Calibri", "%WINDIR%/Fonts/calibri.ttf"},
+	{"Calibri Bold", "%WINDIR%/Fonts/calibrib.ttf"},
+	{"Cambria", "%WINDIR%/Fonts/cambria.ttc"},
+	{"Consolas", "%WINDIR%/Fonts/consola.ttf"},
+	{"Cascadia Mono", "%WINDIR%/Fonts/CascadiaMono.ttf"},
+	{"Consolas Bold", "%WINDIR%/Fonts/consolab.ttf"},
+	{"Cascadia Code", "%WINDIR%/Fonts/CascadiaCode.ttf"},
+	{"Courier New", "%WINDIR%/Fonts/cour.ttf"},
+	{"Lucida Console", "%WINDIR%/Fonts/lucon.ttf"},
+	{"Verdana", "%WINDIR%/Fonts/verdana.ttf"},
+	{"Tahoma", "%WINDIR%/Fonts/tahoma.ttf"},
+	{"Built-in Sans", "builtin:sans"},
+	{"Built-in Sans Bold", "builtin:bold"},
+	{"Built-in Mono", "builtin:mono"},
+};
+#elif PLATFORM_APPLE
+// NOTE: same slots as the linux list where it matters: 0 sans, 2 semibold, 10 mono
+global_variable const FontChoice ui_fonts[] = {
+	{"SF Pro", "/System/Library/Fonts/SFNS.ttf"},
+	{"Helvetica", "/System/Library/Fonts/Helvetica.ttc"},
+	{"Arial Bold", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"},
+	{"Helvetica Neue", "/System/Library/Fonts/HelveticaNeue.ttc"},
+	{"Georgia", "/System/Library/Fonts/Supplemental/Georgia.ttf"},
+	{"Arial", "/System/Library/Fonts/Supplemental/Arial.ttf"},
+	{"Avenir", "/System/Library/Fonts/Avenir.ttc"},
+	{"Avenir Next", "/System/Library/Fonts/Avenir Next.ttc"},
+	{"Verdana", "/System/Library/Fonts/Supplemental/Verdana.ttf"},
+	{"Times New Roman", "/System/Library/Fonts/Supplemental/Times New Roman.ttf"},
+	{"Menlo", "/System/Library/Fonts/Menlo.ttc"},
+	{"SF Mono", "/System/Library/Fonts/SFNSMono.ttf"},
+	{"Monaco", "/System/Library/Fonts/Monaco.ttf"},
+	{"Courier New", "/System/Library/Fonts/Supplemental/Courier New.ttf"},
+	{"Andale Mono", "/System/Library/Fonts/Supplemental/Andale Mono.ttf"},
+	{"Built-in Sans", "builtin:sans"},
+	{"Built-in Sans Bold", "builtin:bold"},
+	{"Built-in Mono", "builtin:mono"},
+};
+#else
 global_variable const FontChoice ui_fonts[] = {
 	{"Noto Sans", "/usr/share/fonts/noto/NotoSans-Regular.ttf"},
 	{"Noto Sans Medium", "/usr/share/fonts/noto/NotoSans-Medium.ttf"},
@@ -54,7 +102,11 @@ global_variable const FontChoice ui_fonts[] = {
 	{"Iosevka", "/usr/share/fonts/iosevka/Iosevka.ttc"},
 	{"DejaVu Sans", "/usr/share/fonts/TTF/DejaVuSans.ttf"},
 	{"DejaVu Sans Mono", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"},
+	{"Built-in Sans", "builtin:sans"},
+	{"Built-in Sans Bold", "builtin:bold"},
+	{"Built-in Mono", "builtin:mono"},
 };
+#endif
 static_assert(ArrayCount(ui_fonts) <= UI_FONT_CHOICES, "grow UI_FONT_CHOICES");
 
 #define UI_FONT_NOTO_SANS          0
@@ -62,7 +114,7 @@ static_assert(ArrayCount(ui_fonts) <= UI_FONT_CHOICES, "grow UI_FONT_CHOICES");
 #define UI_FONT_JETBRAINS_MONO     10
 
 internal const FontChoice *font_choice(u32 index) { return (index < ArrayCount(ui_fonts)) ? &ui_fonts[index] : &ui_fonts[0]; }
-internal b32 font_installed(u32 index) { return index < ArrayCount(ui_fonts) && access(ui_fonts[index].path, R_OK) == 0; }
+internal b32 font_installed(u32 index) { return index < ArrayCount(ui_fonts) && font_path_readable(ui_fonts[index].path); }
 
 global_variable const char *ui_grid_names[]    = {"dots", "lines", "off"};
 global_variable const char *ui_port_names[]    = {"hover", "always", "off"};

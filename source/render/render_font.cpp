@@ -1,5 +1,56 @@
+//- built in fonts
+// NOTE: noto sans / noto sans mono (SIL OFL 1.1, data/fonts/OFL.txt), baked in so the app
+// never depends on what the system has installed. system fonts still win when present.
+
+EMBED_FILE(font_builtin_sans, "data/fonts/NotoSans-Regular.ttf");
+EMBED_FILE(font_builtin_bold, "data/fonts/NotoSans-Bold.ttf");
+EMBED_FILE(font_builtin_mono, "data/fonts/NotoSansMono-Regular.ttf");
+
+internal String8 font_builtin(const char *path)
+{
+	if(!strcmp(path, "builtin:sans")) return EmbeddedString8(font_builtin_sans);
+	if(!strcmp(path, "builtin:bold")) return EmbeddedString8(font_builtin_bold);
+	if(!strcmp(path, "builtin:mono")) return EmbeddedString8(font_builtin_mono);
+	return str8_zero();
+}
+
 //- font files
 
+#if PLATFORM_WINDOWS
+// NOTE: first one that exists wins. segoe ui, consolas and arial ship with every windows install.
+global_variable const char *font_paths_regular[] = {
+	"%WINDIR%/Fonts/segoeui.ttf",
+	"%WINDIR%/Fonts/arial.ttf",
+	"%WINDIR%/Fonts/tahoma.ttf",
+};
+global_variable const char *font_paths_semibold[] = {
+	"%WINDIR%/Fonts/seguisb.ttf",
+	"%WINDIR%/Fonts/segoeuib.ttf",
+	"%WINDIR%/Fonts/arialbd.ttf",
+};
+global_variable const char *font_paths_mono[] = {
+	"%WINDIR%/Fonts/CascadiaMono.ttf",
+	"%WINDIR%/Fonts/consola.ttf",
+	"%WINDIR%/Fonts/cour.ttf",
+};
+#elif PLATFORM_APPLE
+// NOTE: first one that exists wins. SF Pro (a variable font, freetype takes its default
+// instance), helvetica and menlo ship with every macos.
+global_variable const char *font_paths_regular[] = {
+	"/System/Library/Fonts/SFNS.ttf",
+	"/System/Library/Fonts/Helvetica.ttc",
+	"/System/Library/Fonts/Supplemental/Arial.ttf",
+};
+global_variable const char *font_paths_semibold[] = {
+	"/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+	"/System/Library/Fonts/SFNS.ttf",
+};
+global_variable const char *font_paths_mono[] = {
+	"/System/Library/Fonts/SFNSMono.ttf",
+	"/System/Library/Fonts/Menlo.ttc",
+	"/System/Library/Fonts/Monaco.ttf",
+};
+#else
 // NOTE: first one that exists wins. noto is on basically every linux desktop.
 global_variable const char *font_paths_regular[] = {
 	"/usr/share/fonts/noto/NotoSans-Regular.ttf",
@@ -26,10 +77,46 @@ global_variable const char *font_paths_mono[] = {
 	"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
 };
 
+#endif
+
+// NOTE: windows font paths are written as %WINDIR%/Fonts/..., windows isn't always on C:
+internal const char *font_resolve_path(const char *path, char *buffer, u32 size)
+{
+#if PLATFORM_WINDOWS
+	const char *prefix = "%WINDIR%";
+	u64         length = strlen(prefix);
+	if(strncmp(path, prefix, length) == 0) {
+		WCHAR wide[MAX_PATH];
+		UINT  got = GetWindowsDirectoryW(wide, ArrayCount(wide));
+		char  windir[MAX_PATH * 4];
+		if(got == 0 || got >= ArrayCount(wide)) snprintf(windir, sizeof(windir), "C:/Windows");
+		else win32_wide_to_utf8(wide, (s64)got, windir, sizeof(windir));
+		snprintf(buffer, size, "%s%s", windir, path + length);
+		return buffer;
+	}
+#endif
+	return path;
+}
+
+internal b32 font_path_readable(const char *path)
+{
+	if(!strncmp(path, "builtin:", 8)) return font_builtin(path).size > 0;
+	char buffer[1024];
+	return access(font_resolve_path(path, buffer, sizeof(buffer)), R_OK) == 0;
+}
+
+internal String8 font_load_path(Arena *arena, const char *path)
+{
+	if(!strncmp(path, "builtin:", 8)) return font_builtin(path);
+	char buffer[1024];
+	return FileLoad(arena, str8((char *)font_resolve_path(path, buffer, sizeof(buffer))));
+}
+
 internal String8 font_load_first(Arena *arena, const char **paths, u32 count)
 {
 	for(u32 index = 0; index < count; ++index) {
-		String8 path = str8(paths[index]);
+		char    buffer[1024];
+		String8 path = str8((char *)font_resolve_path(paths[index], buffer, sizeof(buffer)));
 		if(FileExists(arena, path)) {
 			String8 data = FileLoad(arena, path);
 			if(data.size > 0) {
@@ -99,15 +186,10 @@ internal b32 font_init(Arena *arena, FontSystem *fonts)
 	fonts->font_data[FONT_REGULAR]  = font_load_first(arena, font_paths_regular, ArrayCount(font_paths_regular));
 	fonts->font_data[FONT_SEMIBOLD] = font_load_first(arena, font_paths_semibold, ArrayCount(font_paths_semibold));
 	fonts->font_data[FONT_MONO]     = font_load_first(arena, font_paths_mono, ArrayCount(font_paths_mono));
-	if(fonts->font_data[FONT_REGULAR].size == 0) {
-		Log("no usable font found (install noto-fonts or dejavu)");
-		return false;
-	}
-	for(u32 kind = 0; kind < FONT_KIND_COUNT; ++kind) {
-		if(fonts->font_data[kind].size == 0) {
-			fonts->font_data[kind] = fonts->font_data[FONT_REGULAR];
-		}
-	}
+	// NOTE: nothing installed (or not where we look): the built in faces
+	if(fonts->font_data[FONT_REGULAR].size == 0)  fonts->font_data[FONT_REGULAR]  = font_builtin("builtin:sans");
+	if(fonts->font_data[FONT_SEMIBOLD].size == 0) fonts->font_data[FONT_SEMIBOLD] = font_builtin("builtin:bold");
+	if(fonts->font_data[FONT_MONO].size == 0)     fonts->font_data[FONT_MONO]     = font_builtin("builtin:mono");
 
 	for(u32 kind = 0; kind < FONT_KIND_COUNT; ++kind) fonts->face_index[kind] = -1;
 	fonts->buffer    = hb_buffer_create();

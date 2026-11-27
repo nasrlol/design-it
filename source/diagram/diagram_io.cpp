@@ -1,4 +1,6 @@
+#if !PLATFORM_WINDOWS
 #include <dirent.h>
+#endif
 #include <sys/stat.h>
 
 //- string builder on arena
@@ -703,16 +705,68 @@ internal void scan_cpp_file(Diagram *d, Arena *arena, const char *path, s32 pare
 	}
 }
 
+internal b32 scan_is_header(const char *name)
+{
+	u64 len = strlen(name);
+	return (len > 2 && !strcmp(name + len - 2, ".h")) || (len > 4 && !strcmp(name + len - 4, ".hpp"));
+}
+
+internal b32 scan_skip_dir(const char *name)
+{
+	return name[0] == '.' || !strcmp(name, "build") || !strcmp(name, "protocols") || !strcmp(name, "node_modules");
+}
+
+#if PLATFORM_WINDOWS
+internal void scan_cpp_dir(Diagram *d, Arena *arena, const char *path, u32 depth)
+{
+	if(depth > 4) return;
+	WCHAR wide[MAX_PATH * 2];
+	win32_utf8_to_wide(path, -1, wide, ArrayCount(wide));
+	DWORD attributes = GetFileAttributesW(wide);
+	if(attributes == INVALID_FILE_ATTRIBUTES) return;
+	if(!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+		if(scan_is_header(path)) scan_cpp_file(d, arena, path, -1);
+		return;
+	}
+
+	const char *base = strrchr(path, '/');
+	const char *back = strrchr(path, '\\');
+	if(back && (!base || back > base)) base = back;
+	s32 mod = -1;
+	if(depth > 0 && base && base[1]) {
+		mod = diagram_add_node(d, NODE_MODULE, base + 1, 0, 0);
+	}
+
+	WCHAR pattern[MAX_PATH * 2];
+	int   length = win32_utf8_to_wide(path, -1, pattern, ArrayCount(pattern) - 3);
+	pattern[length++] = L'\\';
+	pattern[length++] = L'*';
+	pattern[length]   = 0;
+	WIN32_FIND_DATAW data;
+	HANDLE           find = FindFirstFileW(pattern, &data);
+	if(find == INVALID_HANDLE_VALUE) return;
+	do {
+		char name[MAX_PATH * 4];
+		win32_wide_to_utf8(data.cFileName, -1, name, sizeof(name));
+		if(scan_skip_dir(name)) continue;
+		char child[640];
+		snprintf(child, sizeof(child), "%s/%s", path, name);
+		if(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+			if(!(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) scan_cpp_dir(d, arena, child, depth + 1);
+		} else if(scan_is_header(name)) {
+			scan_cpp_file(d, arena, child, mod);
+		}
+	} while(FindNextFileW(find, &data));
+	FindClose(find);
+}
+#else
 internal void scan_cpp_dir(Diagram *d, Arena *arena, const char *path, u32 depth)
 {
 	if(depth > 4) return;
 	struct stat st;
 	if(stat(path, &st) != 0) return;
 	if(S_ISREG(st.st_mode)) {
-		u64 len = strlen(path);
-		if((len > 2 && !strcmp(path + len - 2, ".h")) || (len > 4 && !strcmp(path + len - 4, ".hpp"))) {
-			scan_cpp_file(d, arena, path, -1);
-		}
+		if(scan_is_header(path)) scan_cpp_file(d, arena, path, -1);
 		return;
 	}
 	if(!S_ISDIR(st.st_mode)) return;
@@ -727,23 +781,21 @@ internal void scan_cpp_dir(Diagram *d, Arena *arena, const char *path, u32 depth
 
 	struct dirent *ent;
 	while((ent = readdir(dir)) != NULL) {
-		if(ent->d_name[0] == '.') continue;
-		if(!strcmp(ent->d_name, "build") || !strcmp(ent->d_name, "protocols") || !strcmp(ent->d_name, "node_modules")) continue;
+		if(scan_skip_dir(ent->d_name)) continue;
 		char child[640];
 		snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
 		struct stat cst;
 		if(stat(child, &cst) != 0) continue;
 		if(S_ISDIR(cst.st_mode)) {
 			scan_cpp_dir(d, arena, child, depth + 1);
-		} else {
-			u64 len = strlen(ent->d_name);
-			if((len > 2 && !strcmp(ent->d_name + len - 2, ".h")) || (len > 4 && !strcmp(ent->d_name + len - 4, ".hpp"))) {
-				scan_cpp_file(d, arena, child, mod);
-			}
+		} else if(scan_is_header(ent->d_name)) {
+			scan_cpp_file(d, arena, child, mod);
 		}
 	}
 	closedir(dir);
 }
+
+#endif
 
 internal u32 diagram_scan_cpp(Diagram *d, const char *path)
 {

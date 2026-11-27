@@ -15,6 +15,7 @@ struct WaylandState {
 	struct wl_seat                     *seat;
 	struct wp_cursor_shape_manager_v1  *cursor_shape_manager;
 	struct zxdg_decoration_manager_v1  *decoration_manager;
+	struct wl_data_device_manager      *data_device_manager;
 	u32 compositor_version;
 	u32 layer_shell_version;
 
@@ -48,6 +49,15 @@ struct WaylandState {
 	u32 pointer_serial;     // last enter, needed to change the cursor shape
 	u32 cursor;             // PlatformCursor currently shown
 
+	//- drag and drop (files, text/uri-list)
+	struct wl_data_device *data_device;
+	struct wl_data_offer  *pending_offer;     // newest offer, its mime types are still arriving
+	b32                    pending_offer_uri; // pending_offer offered text/uri-list
+	struct wl_data_offer  *drag_offer;        // the offer of the drag over our surface
+	b32                    drag_offer_uri;
+	f32                    drag_x;
+	f32                    drag_y;
+
 	// key repeat, wayland leaves it to the client
 	s32 repeat_rate;     // per second, 0 = off
 	s32 repeat_delay_ms;
@@ -64,11 +74,9 @@ struct WaylandState {
 	b32 should_close;
 };
 
-struct PlatformWindow {
-	WaylandState wayland;
-};
 
-internal PlatformWindow *wayland_window_open(Arena *arena, WindowParams params);
+// NOTE: fills window->wayland, false when there is no wayland display (the caller tries x11)
+internal b32  wayland_window_open(PlatformWindow *window, WindowParams params);
 // NOTE: blocks up to timeout_ms (-1 forever) for wayland events or extra_fd becoming readable.
 // fills input. false once the window should close.
 internal b32  wayland_window_pump(PlatformWindow *window, PlatformInput *input, s64 timeout_ns, int *extra_fds, u32 extra_count, u32 *ready_mask);
@@ -81,21 +89,5 @@ internal void wayland_window_request_frame(PlatformWindow *window); // call righ
 internal void wayland_window_cancel_frame(PlatformWindow *window);  // the present didn't happen
 internal b32  wayland_window_frame_ready(PlatformWindow *window);
 internal void wayland_window_set_cursor(PlatformWindow *window, PlatformCursor cursor);
-
-#define PlatformWindowOpen(arena, params)                       wayland_window_open(arena, params)
-#define PlatformWindowPump(window, input, timeout_ns, fds, count, ready) wayland_window_pump(window, input, timeout_ns, fds, count, ready)
-#define PlatformWindowLastFrameDone(window)                      ((window)->wayland.last_frame_done_ns)
-#define PlatformWindowFrameRequested(window)                     ((window)->wayland.frame_requested_ns)
-#define PlatformWindowSize(window, w, h, s)                     wayland_window_size(window, w, h, s)
-#define PlatformWindowTakeResized(window)                       wayland_window_take_resized(window)
-#define PlatformWindowClose(window)                             wayland_window_close(window)
-#define PlatformWindowBeginMove(window)                         wayland_window_begin_move(window)
-#define PlatformWindowToggleMaximized(window)                   wayland_window_toggle_maximized(window)
-#define PlatformWindowRequestFrame(window)                      wayland_window_request_frame(window)
-#define PlatformWindowCancelFrame(window)                       wayland_window_cancel_frame(window)
-#define PlatformWindowFrameReady(window)                        wayland_window_frame_ready(window)
-#define PlatformWindowIsLayer(window)                           ((window)->wayland.is_layer)
-#define PlatformWindowSetCursor(window, cursor)                 wayland_window_set_cursor(window, cursor)
-#define PlatformWindowSuspended(window)                         ((window)->wayland.suspended)
 
 #endif // PLATFORM_LINUX_WAYLAND_H

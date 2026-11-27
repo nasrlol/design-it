@@ -55,6 +55,7 @@ typedef enum ViewKind {
 	VIEW_PROFILER,  // frame, memory, heap, arenas, threads, process, gpu, fonts, diagram
 	VIEW_VIEWS,     // catalog of every openable view
 	VIEW_STATUS,    // bottom status bar (itself a view!)
+	VIEW_HELP,      // the user manual (help.txt, baked into the binary)
 	VIEW_KIND_COUNT,
 } ViewKind;
 
@@ -191,6 +192,7 @@ struct App {
 	FontSystem      fonts;
 	DrawList        draw;
 	u32             width, height, scale;
+	f32             ui_scale; // fractional display scale on top of the integer scale (win32 150% = 2 * 0.75)
 
 	Profiler *profiler;
 	Settings  settings;

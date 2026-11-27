@@ -1,7 +1,14 @@
 #include "base/base_include.h"
+#if PLATFORM_LINUX
 #include <sys/prctl.h>
 #include <sys/inotify.h>
 #include <dlfcn.h>
+#elif PLATFORM_APPLE
+#include <dlfcn.h>
+#include <sys/event.h>
+#elif PLATFORM_WINDOWS
+#include <timeapi.h>
+#endif
 #include "core_include.h"
 #include "platform_include.h"
 #include "render_include.h"
@@ -9,6 +16,10 @@
 #include "app.h"
 #include "app_settings.h"
 #include "app_ui.h"
+
+//- the manual
+// NOTE: help.txt at the repo root, baked in (the help view, :help, --manual)
+EMBED_FILE(design_help_text, "help.txt");
 
 //- args and paths
 
@@ -46,6 +57,9 @@ internal void app_parse_args(AppArgs *args, int argc, char **argv)
 			snprintf(args->export_svg, sizeof(args->export_svg), "%s", value);
 		} else if(arg_value(arg, "--set", &value) && value) {
 			if(args->set_count < ArrayCount(args->sets)) args->sets[args->set_count++] = (char *)value;
+		} else if(arg_value(arg, "--manual", &value)) {
+			fwrite(design_help_text, 1, (size_t)(design_help_text_end - design_help_text), stdout);
+			exit(0);
 		} else if(arg[0] != '-') {
 			snprintf(args->open_file, sizeof(args->open_file), "%s", arg);
 		} else {
@@ -53,15 +67,29 @@ internal void app_parse_args(AppArgs *args, int argc, char **argv)
 			       "  --template=<name>    arch | ecs | microservices | compiler | uml | stress\n"
 			       "  --scan=<path>        scan C/C++ headers into a live interactive UML diagram\n"
 			       "  --export-svg=<out>   export diagram to themed vector SVG and exit\n"
-			       "  --layer              open as a wlr layer shell overlay\n"
+			       "  --layer              open as an overlay window (no frame, always on top)\n"
 			       "  --anchor=<edge>      overlay anchor (implies --layer)\n"
 			       "  --open=<view>        focus or open a view at startup (canvas, outline, inspector, frame, ...)\n"
 			       "  --set=\"name=value\"   override any setting (e.g. --set=\"color scheme=nord\")\n"
-			       "  --screenshot=<ppm>   render a frame to PPM and quit\n");
+			       "  --screenshot=<ppm>   render a frame to PPM and quit\n"
+			       "  --manual             print the full user manual (also: F1 or :help in the app)\n"
+			       "\n"
+			       "drag a .dit / .dit.txt onto the window to open it, a folder to scan it.\n");
 			OSExit(0);
 			exit(0);
 		}
 	}
+}
+
+internal void make_directory(const char *path)
+{
+#if PLATFORM_WINDOWS
+	WCHAR wide[MAX_PATH * 2];
+	win32_utf8_to_wide(path, -1, wide, ArrayCount(wide));
+	CreateDirectoryW(wide, NULL);
+#else
+	mkdir(path, 0755);
+#endif
 }
 
 internal void make_directories(const char *path)
@@ -69,22 +97,40 @@ internal void make_directories(const char *path)
 	char tmp[1024];
 	snprintf(tmp, sizeof(tmp), "%s", path);
 	for(char *p = tmp + 1; *p; ++p) {
-		if(*p == '/') {
-			*p = 0;
-			mkdir(tmp, 0755);
-			*p = '/';
+		if(*p == '/' || *p == '\\') {
+			char separator = *p;
+			// NOTE: "C:" on its own is not a directory to create
+			if(p[-1] != ':') {
+				*p = 0;
+				make_directory(tmp);
+				*p = separator;
+			}
 		}
 	}
-	mkdir(tmp, 0755);
+	make_directory(tmp);
 }
 
 internal String8 app_data_dir(Arena *arena)
 {
-	char        buffer[1024];
+	char buffer[1024];
+#if PLATFORM_WINDOWS
+	// NOTE: %APPDATA%\design-it (roaming), the utf-16 variable so non ascii user names work
+	WCHAR       wide[MAX_PATH * 2];
+	DWORD       length = GetEnvironmentVariableW(L"APPDATA", wide, ArrayCount(wide));
+	char        appdata[MAX_PATH * 4];
+	if(length > 0 && length < ArrayCount(wide)) win32_wide_to_utf8(wide, (s64)length, appdata, sizeof(appdata));
+	else snprintf(appdata, sizeof(appdata), ".");
+	for(char *at = appdata; *at; ++at) if(*at == '\\') *at = '/';
+	snprintf(buffer, sizeof(buffer), "%s/design-it", appdata);
+#elif PLATFORM_APPLE
+	const char *home = getenv("HOME");
+	snprintf(buffer, sizeof(buffer), "%s/Library/Application Support/design-it", home ? home : "/tmp");
+#else
 	const char *xdg  = getenv("XDG_DATA_HOME");
 	const char *home = getenv("HOME");
 	if(xdg && xdg[0]) snprintf(buffer, sizeof(buffer), "%s/design-it", xdg);
 	else              snprintf(buffer, sizeof(buffer), "%s/.local/share/design-it", home ? home : "/tmp");
+#endif
 	make_directories(buffer);
 	String8 view = str8(buffer);
 	String8 copy = PushString8(arena, view.size + 1);
@@ -97,8 +143,11 @@ internal String8 app_data_dir(Arena *arena)
 #include "app_ui.cpp"
 
 //- heap profiling (malloc interposer in host binary only, identical to mp3_player)
+// NOTE: glibc only. the ucrt has no __libc_* entry points to forward to, on windows the heap
+// counters in the profiler just stay at zero.
 
 #if !defined(DESIGN_UI_DLL) || !DESIGN_UI_DLL
+#if PLATFORM_LINUX
 extern "C" {
 void *__libc_malloc(size_t size);
 void *__libc_calloc(size_t count, size_t size);
@@ -146,6 +195,7 @@ extern "C" int   posix_memalign(void **out, size_t alignment, size_t size)
 	*out = p;
 	return 0;
 }
+#endif // PLATFORM_LINUX
 
 //- state persistence (tagged chunks: settings + dockable layout)
 
@@ -207,19 +257,186 @@ internal void app_load_state(App *app)
 	scratch_end(&sc);
 }
 
-//- hot reload (watches build/design_ui.so with inotify)
+//- hot reload (linux: watches build/design_ui.so with inotify, windows: build/design_ui.dll
+// with a directory change notification)
 
 typedef struct UiCode UiCode;
 struct UiCode {
 	void          *handle;
 	DesignUiFrame *frame;
-	int            watch_fd;
+	int            watch_fd; // inotify fd, or the change notification HANDLE on windows
 	char           so_path[512];
 	char           so_dir[512];
 	char           copy_path[512];
+#if PLATFORM_WINDOWS
+	char           loaded_copy[512]; // the live copy can't be deleted while it's mapped
+	FILETIME       loaded_time;
+#endif
 };
 
-#if defined(DESIGN_HOT_RELOAD) && DESIGN_HOT_RELOAD
+#if defined(DESIGN_HOT_RELOAD) && DESIGN_HOT_RELOAD && PLATFORM_WINDOWS
+internal b32 ui_code_file_time(const char *path, FILETIME *out)
+{
+	WIN32_FILE_ATTRIBUTE_DATA data;
+	if(!GetFileAttributesExA(path, GetFileExInfoStandard, &data)) return false;
+	*out = data.ftLastWriteTime;
+	return true;
+}
+
+internal void ui_code_load(App *app, UiCode *code)
+{
+	FILETIME written = {};
+	if(!ui_code_file_time(code->so_path, &written)) return;
+	// NOTE: load a copy, the original stays writable for the next build
+	char temp[MAX_PATH];
+	DWORD temp_length = GetTempPathA(sizeof(temp), temp);
+	if(temp_length == 0 || temp_length >= sizeof(temp)) snprintf(temp, sizeof(temp), "%s\\", code->so_dir);
+	snprintf(code->copy_path, sizeof(code->copy_path), "%sdesign_ui_live_%lu_%u.dll", temp, GetCurrentProcessId(), app->ui_generation + 1);
+	if(!CopyFileA(code->so_path, code->copy_path, FALSE)) return; // still being written, the next notification retries
+
+	HMODULE h = LoadLibraryA(code->copy_path);
+	if(!h) {
+		app_message(app, "reload failed: LoadLibrary error %lu", GetLastError());
+		DeleteFileA(code->copy_path);
+		return;
+	}
+	u64 *sig = (u64 *)(void *)GetProcAddress(h, DESIGN_UI_SIZE_SYMBOL);
+	DesignUiFrame *fn = (DesignUiFrame *)(void *)GetProcAddress(h, DESIGN_UI_FRAME_SYMBOL);
+	if(!sig || *sig != DESIGN_UI_SIGNATURE || !fn) {
+		FreeLibrary(h);
+		DeleteFileA(code->copy_path);
+		code->loaded_time = written; // don't retry this build
+		app_message(app, "struct layout changed — restart to apply");
+		return;
+	}
+	if(code->handle) {
+		FreeLibrary((HMODULE)code->handle);
+		if(code->loaded_copy[0]) DeleteFileA(code->loaded_copy);
+	}
+	code->handle      = (void *)h;
+	code->frame       = fn;
+	code->loaded_time = written;
+	snprintf(code->loaded_copy, sizeof(code->loaded_copy), "%s", code->copy_path);
+	++app->ui_generation;
+	app_message(app, "ui reloaded (#%u)", app->ui_generation);
+}
+
+internal void ui_code_init(App *app, UiCode *code)
+{
+	char  exe[512] = {};
+	DWORD len      = GetModuleFileNameA(NULL, exe, sizeof(exe));
+	if(len == 0 || len >= sizeof(exe)) return;
+	char *slash = strrchr(exe, '\\');
+	if(!slash) return;
+	*slash = 0;
+
+	snprintf(code->so_dir, sizeof(code->so_dir), "%s", exe);
+	snprintf(code->so_path, sizeof(code->so_path), "%s\\design_ui.dll", exe);
+
+	HANDLE watch = FindFirstChangeNotificationA(code->so_dir, FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
+	code->watch_fd = (watch == INVALID_HANDLE_VALUE) ? -1 : (int)(smm)watch;
+	ui_code_load(app, code);
+}
+
+internal b32 ui_code_poll(App *app, UiCode *code)
+{
+	if(code->watch_fd == -1) return false;
+	HANDLE watch = (HANDLE)(smm)code->watch_fd;
+	if(WaitForSingleObject(watch, 0) != WAIT_OBJECT_0) return false;
+	FindNextChangeNotification(watch);
+
+	FILETIME written = {};
+	if(!ui_code_file_time(code->so_path, &written) || CompareFileTime(&written, &code->loaded_time) == 0) return false;
+	u32 generation = app->ui_generation;
+	ui_code_load(app, code);
+	return app->ui_generation != generation;
+}
+
+internal void ui_code_shutdown(UiCode *code)
+{
+	if(code->handle) FreeLibrary((HMODULE)code->handle);
+	if(code->loaded_copy[0]) DeleteFileA(code->loaded_copy);
+	if(code->watch_fd != -1) FindCloseChangeNotification((HANDLE)(smm)code->watch_fd);
+	code->handle   = NULL;
+	code->watch_fd = -1;
+}
+#elif defined(DESIGN_HOT_RELOAD) && DESIGN_HOT_RELOAD && PLATFORM_APPLE
+// NOTE: kqueue watching the build directory, its fd goes into the pump like inotify's does
+internal void ui_code_load(App *app, UiCode *code)
+{
+	if(access(code->so_path, R_OK) != 0) return;
+	const char *tmp_dir = getenv("TMPDIR");
+	if(!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
+	snprintf(code->copy_path, sizeof(code->copy_path), "%s/design_ui_live_%d_%u.dylib", tmp_dir, (int)getpid(), app->ui_generation + 1);
+	FILE *in  = fopen(code->so_path, "rb");
+	FILE *out = in ? fopen(code->copy_path, "wb") : NULL;
+	if(!in || !out) {
+		if(in) fclose(in);
+		if(out) fclose(out);
+		return;
+	}
+	u8     buf[32768];
+	size_t n;
+	while((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
+	fclose(in);
+	fclose(out);
+
+	void *h = dlopen(code->copy_path, RTLD_NOW | RTLD_LOCAL);
+	unlink(code->copy_path);
+	if(!h) {
+		app_message(app, "reload failed: %s", dlerror());
+		return;
+	}
+	u64 *sig = (u64 *)dlsym(h, DESIGN_UI_SIZE_SYMBOL);
+	DesignUiFrame *fn = (DesignUiFrame *)dlsym(h, DESIGN_UI_FRAME_SYMBOL);
+	if(!sig || *sig != DESIGN_UI_SIGNATURE || !fn) {
+		dlclose(h);
+		app_message(app, "struct layout changed — restart to apply");
+		return;
+	}
+	if(code->handle) dlclose(code->handle);
+	code->handle = h;
+	code->frame  = fn;
+	++app->ui_generation;
+	app_message(app, "ui reloaded (#%u)", app->ui_generation);
+}
+
+internal void ui_code_init(App *app, UiCode *code)
+{
+	char     exe[512] = {};
+	uint32_t size     = sizeof(exe);
+	if(_NSGetExecutablePath(exe, &size) != 0) return;
+	char *slash = strrchr(exe, '/');
+	if(!slash) return;
+	*slash = 0;
+	snprintf(code->so_dir, sizeof(code->so_dir), "%s", exe);
+	snprintf(code->so_path, sizeof(code->so_path), "%s/design_ui.dylib", exe);
+
+	int queue = kqueue();
+	int dir   = open(code->so_dir, O_EVTONLY);
+	if(queue >= 0 && dir >= 0) {
+		struct kevent change;
+		EV_SET(&change, (uintptr_t)dir, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB, 0, NULL);
+		kevent(queue, &change, 1, NULL, 0, NULL);
+		code->watch_fd = queue;
+	}
+	ui_code_load(app, code);
+}
+
+internal b32 ui_code_poll(App *app, UiCode *code)
+{
+	if(code->watch_fd < 0) return false;
+	struct kevent   events[8];
+	struct timespec zero    = {};
+	int             count   = kevent(code->watch_fd, NULL, 0, events, 8, &zero);
+	if(count <= 0) return false;
+	u32 generation = app->ui_generation;
+	ui_code_load(app, code);
+	return app->ui_generation != generation;
+}
+
+internal void ui_code_shutdown(UiCode *code) {}
+#elif defined(DESIGN_HOT_RELOAD) && DESIGN_HOT_RELOAD
 internal void ui_code_load(App *app, UiCode *code)
 {
 	if(access(code->so_path, R_OK) != 0) return;
@@ -305,6 +522,7 @@ internal b32 ui_code_poll(App *app, UiCode *code)
 	if(changed) ui_code_load(app, code);
 	return changed;
 }
+internal void ui_code_shutdown(UiCode *code) {}
 #endif
 
 //- anchor parser
@@ -317,6 +535,47 @@ internal u32 parse_anchor(const char *s)
 	if(strstr(s, "left"))   a |= PLATFORM_ANCHOR_LEFT;
 	if(strstr(s, "right"))  a |= PLATFORM_ANCHOR_RIGHT;
 	return a;
+}
+
+//- live resize
+// NOTE: win32 / cocoa call this from inside their modal resize loop, while app_run is blocked in
+// the pump. one frame at the new size with the input as it last was (held state, no events).
+
+global_variable UiCode       *app_host_ui_code;
+global_variable PlatformInput app_host_last_input;
+
+internal void app_live_refresh(void *user)
+{
+	App *app = (App *)user;
+	if(app->quit || PlatformWindowSuspended(app->window)) return;
+	if(PlatformWindowTakeResized(app->window) || app->renderer.swapchain_dirty) {
+		PlatformWindowSize(app->window, &app->width, &app->height, &app->scale);
+		vk_resize(&app->renderer, app->width * app->scale, app->height * app->scale);
+	}
+	if(app->width == 0 || app->height == 0) return;
+
+	PlatformInput input = app_host_last_input;
+	for(u32 index = 0; index < ArrayCount(input.mouse); ++index) input.mouse[index].half_transition_count = 0;
+	input.key_count  = 0;
+	input.text_size  = 0;
+	input.scroll_x   = 0;
+	input.scroll_y   = 0;
+	input.drop_count = 0;
+	input.changed    = true;
+
+	u64 now            = time_now_ns();
+	app->dt            = Min((f32)((f64)(now - app->last_frame_ns) / 1e9), 0.1f);
+	app->last_frame_ns = now;
+	app->time         += app->dt;
+	app->ui_scale      = PlatformWindowUiScale(app->window);
+
+	DrawInstance *mapped = vk_frame_begin(&app->renderer);
+	app->draw.instances  = mapped ? mapped : app->draw.own;
+	if(app_host_ui_code && app_host_ui_code->frame) app_host_ui_code->frame(app, &input, wake_main_fd());
+	else ui_frame(app, &input);
+	u32 clear = PlatformWindowIsLayer(app->window) ? 0x0B0B0B00u : app->settings.colors[UI_COLOR_BG];
+	PlatformWindowRequestFrame(app->window);
+	if(!vk_render(&app->renderer, &app->draw, &app->fonts, clear)) PlatformWindowCancelFrame(app->window);
 }
 
 //- host main loop
@@ -378,20 +637,28 @@ internal int app_run(App *app)
 
 	app->window = PlatformWindowOpen(arena, params);
 	if(!app->window) {
-		fprintf(stderr, "could not open a wayland window\n");
+#if PLATFORM_LINUX
+		platform_show_error("design-it", "Could not open a window: no Wayland compositor and no X11 display found.");
+#else
+		platform_show_error("design-it", "Could not open a window.");
+#endif
 		return 1;
 	}
 	PlatformWindowSize(app->window, &app->width, &app->height, &app->scale);
+	app->ui_scale = PlatformWindowUiScale(app->window);
 
 	if(!font_init(arena, &app->fonts)) {
-		fprintf(stderr, "font init failed\n");
+		platform_show_error("design-it", "Font initialization failed (FreeType could not load the built in font).");
 		return 1;
 	}
 	draw_init(arena, &app->draw);
 	profile_arena_register("font run cache", app->fonts.run_arena);
 
-	if(!vk_init(&app->renderer, app->window->wayland.display, app->window->wayland.surface, app->width * app->scale, app->height * app->scale)) {
-		fprintf(stderr, "vulkan init failed\n");
+	if(!vk_init(&app->renderer, PlatformWindowSurfaceSource(app->window), app->width * app->scale, app->height * app->scale)) {
+		char message[768];
+		snprintf(message, sizeof(message), "design-it could not start Vulkan.\n\n%s", vk_loader_error[0] ? vk_loader_error : "vk_init failed");
+		platform_show_error("design-it", message);
+		PlatformWindowClose(app->window);
 		return 1;
 	}
 
@@ -400,6 +667,9 @@ internal int app_run(App *app)
 #if defined(DESIGN_HOT_RELOAD) && DESIGN_HOT_RELOAD
 	ui_code_init(app, &ui_code);
 #endif
+	app_host_ui_code = &ui_code;
+	if(!app->message[0]) app_message(app, "F1: help  ·  drop a .dit file onto the window to open it");
+	PlatformWindowSetRefresh(app->window, app_live_refresh, app);
 
 	app->last_frame_ns = time_now_ns();
 	b32 redraw         = true;
@@ -409,7 +679,11 @@ internal int app_run(App *app)
 	Profiler *profiler = app->profiler;
 	u64 next_frame_ns  = 0;
 
+#if PLATFORM_LINUX
 	prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
+#elif PLATFORM_WINDOWS
+	timeBeginPeriod(1); // 1ms scheduler granularity for the ms fallback waits
+#endif
 	u32 fps_count     = 0;
 	u64 fps_window_ns = time_now_ns();
 
@@ -478,6 +752,8 @@ internal int app_run(App *app)
 		b32 can_present = ready && visible && time_now_ns() >= next_frame_ns;
 		if(!((redraw || app->animating) && can_present) && !input.changed) continue;
 
+		app_host_last_input = input;
+		app->ui_scale       = PlatformWindowUiScale(app->window);
 		u64           frame_start = time_now_ns();
 		DrawInstance *mapped      = can_present ? vk_frame_begin(&app->renderer) : NULL;
 		app->draw.instances       = mapped ? mapped : app->draw.own;
@@ -506,6 +782,9 @@ internal int app_run(App *app)
 	}
 
 	app_save_state(app);
+#if defined(DESIGN_HOT_RELOAD) && DESIGN_HOT_RELOAD
+	ui_code_shutdown(&ui_code);
+#endif
 	vk_shutdown(&app->renderer);
 	PlatformWindowClose(app->window);
 	return 0;
@@ -515,11 +794,17 @@ internal int app_run(App *app)
 
 #if defined(DESIGN_UI_DLL) && DESIGN_UI_DLL
 
+#if PLATFORM_WINDOWS
+#define DESIGN_UI_EXPORT __declspec(dllexport)
+#else
+#define DESIGN_UI_EXPORT __attribute__((visibility("default")))
+#endif
+
 extern "C" {
-__attribute__((visibility("default"))) u64 design_ui_app_size = DESIGN_UI_SIGNATURE;
+DESIGN_UI_EXPORT u64 design_ui_app_size = DESIGN_UI_SIGNATURE;
 }
 
-extern "C" __attribute__((visibility("default"))) void design_ui_frame(App *app, PlatformInput *input, int wake_fd)
+extern "C" DESIGN_UI_EXPORT void design_ui_frame(App *app, PlatformInput *input, int wake_fd)
 {
 	global_wake_fd    = wake_fd;
 	tls_scratch_arena = app->scratch;

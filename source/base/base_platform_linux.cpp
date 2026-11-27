@@ -1,4 +1,5 @@
 
+#if PLATFORM_LINUX
 internal void linux_sig_handler(int signal)
 {
 	u64 COUNT = 4096;
@@ -25,6 +26,8 @@ internal void linux_sig_handler(int signal)
 	}
 	_exit(1);
 }
+
+#endif
 
 internal String8 linux_get_env(const char *var)
 {
@@ -197,7 +200,12 @@ internal void linux_log_with_args(const char *format, ...)
 
 internal String8 linux_read_self(Arena *arena) {
     char exe_path[PATH_MAX] = {};
+#if PLATFORM_APPLE
+	uint32_t capacity = sizeof(exe_path);
+	u64 length = (_NSGetExecutablePath(exe_path, &capacity) == 0) ? strlen(exe_path) : 0;
+#else
 	u64 length = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+#endif
     AssertLog((length > 0), "failed to read /proc/self/exe\n");
     String8 view = {(u8 *)exe_path, (u64)length};
     return str8_clone(arena, &view);
@@ -239,3 +247,14 @@ internal String8List *linux_open_dir(Arena *arena, String8 *path)
     return files_list;
 }
 
+
+#if PLATFORM_LINUX
+//- glibc compatibility
+// NOTE: static libstdc++ and harfbuzz were compiled against a glibc >= 2.38 and call the C23
+// strtol family. defining them here keeps the binary off GLIBC_2.38 (see base_include.h), the
+// only difference is C23's 0b prefix, which nothing here parses.
+extern "C" long               __isoc23_strtol(const char *s, char **end, int base)   { return strtol(s, end, base); }
+extern "C" unsigned long      __isoc23_strtoul(const char *s, char **end, int base)  { return strtoul(s, end, base); }
+extern "C" long long          __isoc23_strtoll(const char *s, char **end, int base)  { return strtoll(s, end, base); }
+extern "C" unsigned long long __isoc23_strtoull(const char *s, char **end, int base) { return strtoull(s, end, base); }
+#endif // PLATFORM_LINUX

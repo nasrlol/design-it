@@ -517,6 +517,136 @@ struct ViewType {
 	const char *name;
 };
 
+//- the manual (help.txt, embedded in app.cpp)
+// NOTE: line offsets built once, the help view and :help <topic> index into them
+
+#define HELP_MAX_LINES 2048
+global_variable u32 help_line_offsets[HELP_MAX_LINES + 1];
+global_variable u32 help_line_count;
+
+internal String8 help_text(void)
+{
+	return EmbeddedString8(design_help_text);
+}
+
+internal void help_index(void)
+{
+	if(help_line_count) return;
+	String8 text = help_text();
+	help_line_offsets[0] = 0;
+	u32 lines = 0;
+	for(u64 i = 0; i < text.size && lines < HELP_MAX_LINES; ++i) {
+		if(text.data[i] == '\n') help_line_offsets[++lines] = (u32)(i + 1);
+	}
+	// NOTE: a trailing newline doesn't start another line
+	if(lines < HELP_MAX_LINES && help_line_offsets[lines] < text.size) help_line_offsets[++lines] = (u32)text.size + 1;
+	help_line_count = lines;
+}
+
+internal String8 help_line(u32 line)
+{
+	help_index();
+	if(line >= help_line_count) return str8_zero();
+	String8 text  = help_text();
+	u32     start = help_line_offsets[line];
+	u32     end   = help_line_offsets[line + 1] - 1; // drop the newline
+	if(end > text.size) end = (u32)text.size;
+	if(end > start && text.data[end - 1] == '\r') --end;
+	return ToString8Size(text.data + start, end > start ? end - start : 0);
+}
+
+internal b32 help_line_is_heading(u32 line)
+{
+	String8 text = help_line(line);
+	if(text.size == 0) return false;
+	b32 dashes = true, upper = false, lower = false;
+	for(u64 i = 0; i < text.size; ++i) {
+		u8 c = text.data[i];
+		if(c != '-' && c != '=') dashes = false;
+		if(c >= 'A' && c <= 'Z') upper = true;
+		if(c >= 'a' && c <= 'z') lower = true;
+	}
+	return dashes || (upper && !lower && text.data[0] != ' ');
+}
+
+// NOTE: numbered section headings look like "10. EDGES: KINDS, CREATING, ROUTING"
+internal String8 help_heading_title(u32 line)
+{
+	String8 text = help_line(line);
+	if(text.size == 0 || text.data[0] < '0' || text.data[0] > '9' || !help_line_is_heading(line)) return str8_zero();
+	u64 at = 0;
+	while(at < text.size && text.data[at] >= '0' && text.data[at] <= '9') ++at;
+	if(at >= text.size || text.data[at] != '.') return str8_zero();
+	++at;
+	while(at < text.size && text.data[at] == ' ') ++at;
+	return ToString8Size(text.data + at, text.size - at);
+}
+
+// NOTE: best match first: a section whose title starts with the topic, then a section title
+// containing it, then any line of the body. common words map onto the section they mean.
+internal s32 help_find_topic(const char *topic)
+{
+	local_persist const char *aliases[][2] = {
+		{"keys", "keyboard"},       {"key", "keyboard"},        {"shortcuts", "keyboard"},  {"bindings", "keyboard"},
+		{"dsl", "the .dit.txt"},    {"format", "the .dit.txt"}, {"syntax", "the .dit.txt"}, {"text", "the .dit.txt"},
+		{"open", "opening"},        {"files", "opening"},       {"drop", "opening"},        {"drag", "opening"},
+		{"dnd", "opening"},         {"mac", "platform"},        {"macos", "platform"},      {"windows", "platform"},
+		{"linux", "platform"},      {"x11", "platform"},        {"wayland", "platform"},    {"vulkan", "troubleshooting"},
+		{"problems", "troubleshooting"}, {"scan", "scanning"},  {"scanner", "scanning"},    {"theme", "settings"},
+		{"themes", "settings"},     {"colors", "settings"},     {"fonts", "settings"},      {"save", "saving"},
+		{"export", "saving"},       {"svg", "saving"},          {"cli", "command line"},    {"options", "command line"},
+		{"panels", "panels"},       {"tabs", "panels"},         {"views", "the workspace"}, {"workspace", "the workspace"},
+		{"members", "nodes"},       {"sections", "nodes"},      {"node", "nodes"},          {"edge", "edges"},
+		{"focus", "layers"},        {"tags", "layers"},         {"mouse", "canvas: mouse"}, {"canvas", "canvas: keyboard"},
+		{"inspector", "tables"},    {"outline", "tables"},      {"start", "getting started"}, {"modes", "modes"},
+		{"command", "all commands"}, {"commands", "all commands"}, {"align", "layout"},     {"routing", "edges"},
+	};
+	for(u32 index = 0; index < ArrayCount(aliases); ++index) {
+		if(!strcasecmp(topic, aliases[index][0])) { topic = aliases[index][1]; break; }
+	}
+	help_index();
+	u32 size = (u32)strlen(topic);
+	if(!size) return -1;
+
+	// NOTE: the body starts at the first numbered heading, the intro / contents never match
+	u32 body = 0;
+	while(body < help_line_count && help_heading_title(body).size == 0) ++body;
+
+	for(u32 line = body; line < help_line_count; ++line) {
+		String8 title = help_heading_title(line);
+		if(title.size >= size && strncasecmp((char *)title.data, topic, size) == 0) return (s32)line;
+	}
+	for(u32 line = body; line < help_line_count; ++line) {
+		String8 title = help_heading_title(line);
+		if(title.size && str8_contains_nocase(title, topic, size)) return (s32)line;
+	}
+	for(u32 line = body; line < help_line_count; ++line) {
+		if(str8_contains_nocase(help_line(line), topic, size)) return (s32)line;
+	}
+	return -1;
+}
+
+internal void app_open_help(App *app, const char *topic)
+{
+	layout_open(&app->layout, VIEW_HELP);
+	s32 panel = -1;
+	s32 index = layout_find_kind(&app->layout, VIEW_HELP, &panel);
+	if(index < 0) return;
+	View *view = &app->layout.views[index];
+	if(topic && topic[0]) {
+		s32 line = help_find_topic(topic);
+		if(line < 0) {
+			app_message(app, "help: nothing about \"%s\"", topic);
+			return;
+		}
+		view->cursor        = line;
+		view->scroll.target = (f32)line * UI_ROW_H;
+		app_message(app, "help: %s", topic);
+	} else {
+		app_message(app, "help: j/k scroll, :help <topic> jumps, Ctrl+w c closes the tab");
+	}
+}
+
 #define UI_MAX_VIEW_TYPES 48
 
 typedef struct BaseView BaseView;
@@ -536,6 +666,7 @@ global_variable const BaseView ui_base_views[] = {
 	{VIEW_SOURCE,    "source",    "Source"},
 	{VIEW_VIEWS,     "views",     "Views"},
 	{VIEW_STATUS,    "status",    "Status"},
+	{VIEW_HELP,      "help",      "Help"},
 };
 
 internal u32 view_types(ViewType *out)
@@ -595,6 +726,7 @@ typedef enum RowKind {
 	ROW_PALETTE_KIND,
 	ROW_PALETTE_TPL,
 	ROW_SOURCE_LINE,
+	ROW_HELP_LINE,
 	ROW_INSP_FIELD,
 	ROW_SETTING,
 	ROW_PROFILER,
@@ -695,6 +827,10 @@ internal u32 view_columns(ViewKind kind, Column *out)
 		case VIEW_SOURCE:
 			out[0] = {"#",           0.11f, true};
 			out[1] = {"DSL",         0.89f, true};
+			return 2;
+		case VIEW_HELP:
+			out[0] = {"#",           0.08f, true};
+			out[1] = {"Help  (F1, :help <topic>)", 0.92f, true};
 			return 2;
 		case VIEW_VIEWS:
 			out[0] = {"View",        0.45f, false};
@@ -839,6 +975,11 @@ internal u32 view_rows(App *app, View *view, Row *out, u32 max)
 			scratch_end(&sc);
 		} break;
 
+		case VIEW_HELP: {
+			help_index();
+			for(u32 l = 0; l < help_line_count && count < max; ++l) out[count++] = Row{l, 0, ROW_HELP_LINE, 0, 0, 0};
+		} break;
+
 		case VIEW_VIEWS: {
 			ViewType types[UI_MAX_VIEW_TYPES];
 			u32 n = view_types(types);
@@ -956,6 +1097,13 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 			const DiagramTemplate *t = diagram_template_info(row->a);
 			out->text[0] = str8((char *)t->name);
 			out->text[1] = str8((char *)t->description);
+		} break;
+
+		case ROW_HELP_LINE: {
+			out->text[0] = ui_format(arena, "%4u", row->a + 1);
+			out->text[1] = help_line(row->a);
+			// NOTE: headings (all caps lines and their ---- underlines) stand out
+			out->bright  = help_line_is_heading(row->a);
 		} break;
 
 		case ROW_SOURCE_LINE: {
@@ -2002,6 +2150,7 @@ global_variable const CommandDesc ui_commands[] = {
 	{"columns", "",                       "restore hidden columns of focused table",      0},
 	{"reset",   "",                       "reset panel layout to default",                0},
 	{"zoom",    "<0.6-3>",                "set ui zoom",                                  1},
+	{"help",    "[topic]",                "open the manual (F1), jump to a topic",        0},
 	{"q",       "",                       "quit",                                         0},
 };
 
@@ -2100,6 +2249,58 @@ internal void command_accept_completion(App *app, Completion *item)
 	if(item->suffix && pos + 1 < sizeof(app->input)) app->input[pos++] = item->suffix;
 	app->input_size    = pos;
 	app->result_cursor = 0;
+}
+
+//- opening files (the :open command and drag and drop)
+
+internal b32 app_path_is_directory(const char *path)
+{
+#if PLATFORM_WINDOWS
+	WCHAR wide[MAX_PATH * 2];
+	win32_utf8_to_wide(path, -1, wide, ArrayCount(wide));
+	DWORD attributes = GetFileAttributesW(wide);
+	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+	struct stat st;
+	return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+internal void app_refit_canvases(App *app)
+{
+	app->active_node = app->active_edge = -1;
+	for(u32 i = 0; i < UI_MAX_VIEWS; ++i) if(app->layout.views[i].kind == VIEW_CANVAS) app->layout.views[i].cam_fit_pending = true;
+}
+
+// NOTE: a .dit / .dit.txt replaces the diagram (undoable), a directory runs the C/C++ scanner
+internal b32 app_open_file(App *app, const char *path)
+{
+	Diagram *dia = app->diagram;
+	diagram_push_undo(dia);
+	if(app_path_is_directory(path)) {
+		u32 found = diagram_scan_cpp(dia, path);
+		app_refit_canvases(app);
+		app_message(app, "scanned %s -> %u nodes, %u edges", path, found, dia->live_edges);
+		return true;
+	}
+	if(diagram_load_file(dia, path)) {
+		app_refit_canvases(app);
+		app_message(app, "loaded %s (%u nodes, %u edges)", path, dia->live_nodes, dia->live_edges);
+		return true;
+	}
+	app_message(app, "could not load %s", path);
+	return false;
+}
+
+internal void app_handle_drops(App *app, PlatformInput *input)
+{
+	if(input->drop_count == 0) return;
+	Log("drop: %u path(s), first: %s", input->drop_count, input->drop_paths[0]);
+	// NOTE: one diagram per window for now, the first file wins
+	app_open_file(app, input->drop_paths[0]);
+	if(input->drop_count > 1) {
+		app_message(app, "opened %s (%u files dropped, one diagram at a time)", input->drop_paths[0], input->drop_count);
+	}
 }
 
 internal void command_run(App *app)
@@ -2202,15 +2403,10 @@ internal void command_run(App *app)
 		const char *path = (arg && arg[0]) ? arg : (dia->file_path[0] ? dia->file_path : "diagram.dit.txt");
 		if(diagram_save_file(dia, path)) app_message(app, "saved %s", path);
 		else app_message(app, "failed to save %s", path);
+	} else if(!strcmp(text, "help")) {
+		app_open_help(app, arg);
 	} else if(!strcmp(text, "open") && arg) {
-		diagram_push_undo(dia);
-		if(diagram_load_file(dia, arg)) {
-			app->active_node = app->active_edge = -1;
-			for(u32 i = 0; i < UI_MAX_VIEWS; ++i) if(app->layout.views[i].kind == VIEW_CANVAS) app->layout.views[i].cam_fit_pending = true;
-			app_message(app, "loaded %s (%u nodes, %u edges)", arg, dia->live_nodes, dia->live_edges);
-		} else {
-			app_message(app, "could not load %s", arg);
-		}
+		app_open_file(app, arg);
 	} else if(!strcmp(text, "export") && arg) {
 		if(diagram_export_svg(dia, arg, app->settings.colors)) app_message(app, "exported SVG -> %s", arg);
 		else app_message(app, "failed to export %s", arg);
@@ -2489,6 +2685,15 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 			continue;
 		}
 
+		//- the manual, from anywhere
+		if(sym == XKB_KEY_F1) {
+			app_open_help(app, NULL);
+			app->count = 0;
+			view  = focused_view(app);
+			count = (view && view->kind != VIEW_CANVAS) ? view_rows(app, view, rows, UI_MAX_ROWS) : 0;
+			continue;
+		}
+
 		//- numeric prefix
 		if(!ctrl && ((sym >= XKB_KEY_1 && sym <= XKB_KEY_9) || (sym == XKB_KEY_0 && app->count))) {
 			app->count = Min(app->count * 10 + (sym - XKB_KEY_0), 9999u);
@@ -2691,8 +2896,8 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 internal String8 app_font_file(App *app, u32 choice)
 {
 	if(choice >= UI_FONT_CHOICES) return str8_zero();
-	if(app->font_files[choice].size == 0 && access(font_choice(choice)->path, R_OK) == 0) {
-		app->font_files[choice] = FileLoad(app->arena, str8((char *)font_choice(choice)->path));
+	if(app->font_files[choice].size == 0 && font_path_readable(font_choice(choice)->path)) {
+		app->font_files[choice] = font_load_path(app->arena, font_choice(choice)->path);
 	}
 	return app->font_files[choice];
 }
@@ -2713,12 +2918,15 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 	font_set_data(&app->fonts, FONT_MONO,     app_font_file(app, app->settings.font_mono));
 
 	f32 zoom = (app->settings.zoom > 0) ? app->settings.zoom : 1.0f;
+	if(app->ui_scale > 0.25f && app->ui_scale < 4.0f) zoom *= app->ui_scale;
 	font_set_scale(&app->fonts, (f32)app->scale * zoom);
 	PlatformInput input = *input_raw;
 	input.mouse_x /= zoom;
 	input.mouse_y /= zoom;
 
 	if(!layout_valid(&app->layout)) ui_layout_default(&app->layout);
+
+	app_handle_drops(app, &input);
 
 	u64 t_keys = time_now_ns();
 	ui_keyboard(app, &input);

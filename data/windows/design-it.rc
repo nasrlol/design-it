@@ -1,0 +1,2 @@
+// NOTE: compiled by build.bat (llvm-rc / rc for clang, windres for mingw) and linked into design-it.exe
+1 24 "design-it.manifest"

@@ -41,11 +41,21 @@ internal void thread_set_name(String8 name)
 {
     char buffer[16] = {0};
     MemCpy(buffer, name.data, Min(name.size, ArrayCount(buffer) - 1));
+#if PLATFORM_APPLE
+    pthread_setname_np(buffer); // macos: only names the calling thread
+#else
     pthread_setname_np(pthread_self(), buffer);
+#endif
 }
 
 internal u64 thread_current_id(void)
 {
+#if PLATFORM_APPLE
+    u64 id = 0;
+    pthread_threadid_np(NULL, &id);
+    return id;
+#else
     return (u64)gettid();
+#endif
 }
 
