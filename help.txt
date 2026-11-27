@@ -159,6 +159,9 @@ CONTENTS
   touchpad sideways          pan horizontally
   Minimap (bottom right)     click or drag to jump around
   [-] / [+] on a header      collapse / expand that section or module
+  The floating inspector     the card next to the selected node or edge
+                             (see below): click a value to edit it in
+                             place, click < > to change a choice
 
 
 6. CANVAS: KEYBOARD
@@ -171,7 +174,9 @@ CONTENTS
   f                   fit the whole diagram
   Z                   fit the selection
   a                   add a node at the mouse and rename it
-  Enter / i           rename the node, or edit the selected edge's label
+  Enter               step into the floating inspector (below)
+  i                   rename the node, or edit the selected edge's label
+  I                   floating inspector on / off
   c                   collapse / expand the selected node
   yy                  duplicate the selected node
   dd / Delete         delete the selection
@@ -187,6 +192,26 @@ CONTENTS
   /                   search nodes, members, types and labels
   :                   command bar
   F1                  this manual
+
+  The floating inspector is a small card next to the selected node or
+  edge. It holds the Inspector's everyday fields (name, kind,
+  stereotype, color, tag, note, sections and members) so you can edit
+  without leaving the canvas. It hides while you drag, when more than
+  one node is selected, and when the selection scrolls out of view.
+
+  Mouse   click a value, member or section title to edit it in place;
+          < and > step a choice (kind, routing); + on a section adds a
+          member, x on a member deletes it; [-] collapses a section;
+          the x in the corner closes the card until you click the
+          node again. Clicking elsewhere keeps what you typed.
+  Keys    Enter steps in from the canvas, then
+          j / k        move
+          h / l        change a choice, collapse / expand a section
+          Enter        edit the value in place (Enter saves, Esc cancels)
+          a / A        add a member / a section
+          dd, Delete   delete the member or section
+          Esc / Tab    back to the canvas
+  Turn it off for good with :set floating inspector=off (or :view canvas).
 
 
 7. TABLES: OUTLINE, INSPECTOR, EDGES, LAYERS, ...

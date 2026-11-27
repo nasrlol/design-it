@@ -1313,6 +1313,7 @@ internal void start_edit(App *app, EditTargetKind kind, s32 index, const char *i
 {
 	app->edit_kind      = kind;
 	app->edit_index     = index;
+	app->edit_inline    = app->card_focused;
 	app->overlay        = UI_OVERLAY_EDIT;
 	app->overlay_opened = true;
 	snprintf(app->input, sizeof(app->input), "%s", initial ? initial : "");
@@ -1614,6 +1615,417 @@ internal void view_activate(App *app, View *view, Row *row)
 			}
 		} break;
 	}
+}
+
+//- floating inspector
+// NOTE: a small card next to the selection on the canvas, so editing a node doesn't send your eyes
+// (and the keyboard focus) to the other side of the window. it is the Inspector itself: same rows,
+// cells, activate and adjust, minus the fields that only make sense in the full panel. edits run
+// inline in the row. zero allocations: rows live on the scratch arena for the frame.
+
+#define CARD_WIDTH    296.0f
+#define CARD_MAX_ROWS 12
+#define CARD_GAP      14.0f
+
+internal View *focused_view(App *app);
+
+internal b32 card_keeps_field(u32 field)
+{
+	switch(field) {
+		case INSP_N_BORDER: case INSP_N_POS: case INSP_N_COLLAPSED: case INSP_N_PINNED:
+		case INSP_E_SRC: case INSP_E_DST: case INSP_E_SRC_PORT: case INSP_E_DST_PORT:
+			return false;
+	}
+	return true;
+}
+
+internal b32 card_field_is_choice(u32 field)
+{
+	return field == INSP_N_KIND || field == INSP_E_KIND || field == INSP_E_ROUTING;
+}
+
+internal u32 card_rows(App *app, Row *out, u32 max)
+{
+	u32 count = view_rows(app, &app->card_view, out, max);
+	u32 kept  = 0;
+	for(u32 index = 0; index < count; ++index) {
+		if(out[index].kind == ROW_INSP_FIELD && !card_keeps_field(out[index].a)) continue;
+		out[kept++] = out[index];
+	}
+	return kept;
+}
+
+internal u32 card_target_of(App *app)
+{
+	Diagram *dia = app->diagram;
+	if(app->active_node >= 0 && app->active_node < (s32)dia->node_count && dia->nodes[app->active_node].alive) return (u32)app->active_node + 1;
+	if(app->active_edge >= 0 && app->active_edge < (s32)dia->edge_count && dia->edges[app->active_edge].alive) return ((u32)app->active_edge + 1) | CARD_EDGE_BIT;
+	return 0;
+}
+
+// NOTE: which row the running inline edit belongs to
+internal b32 card_row_is_edit(App *app, Row *row)
+{
+	s32 index = app->edit_index;
+	u32 field = 0;
+	switch(app->edit_kind) {
+		case EDIT_MEMBER_LINE:   return row->kind == ROW_MEMBER  && (s32)row->a == index;
+		case EDIT_SECTION_TITLE: return row->kind == ROW_SECTION && (s32)row->a == index;
+		case EDIT_NODE_NAME:     field = INSP_N_NAME;     break;
+		case EDIT_NODE_STEREO:   field = INSP_N_STEREO;   break;
+		case EDIT_NODE_TAG:      field = INSP_N_TAG;      break;
+		case EDIT_NODE_NOTE:     field = INSP_N_NOTE;     break;
+		case EDIT_NODE_COLOR:    field = INSP_N_COLOR;    break;
+		case EDIT_EDGE_LABEL:    field = INSP_E_LABEL;    break;
+		case EDIT_EDGE_SRC_MULT: field = INSP_E_SRC_MULT; break;
+		case EDIT_EDGE_DST_MULT: field = INSP_E_DST_MULT; break;
+		case EDIT_EDGE_TAG:      field = INSP_E_TAG;      break;
+		case EDIT_EDGE_COLOR:    field = INSP_E_COLOR;    break;
+		default: return false;
+	}
+	return row->kind == ROW_INSP_FIELD && row->a == field && (s32)row->b == index;
+}
+
+// NOTE: where the card goes on this canvas, or false when it doesn't show. draw_canvas calls it twice:
+// before its mouse handling, so clicks on the card never reach the diagram underneath, and again after
+// it, so the card follows this frame's selection, drag and snap. the app only redraws on input, a
+// stale decision would stick until the next mouse move. pure apart from the target reset.
+internal b32 card_place(App *app, PlatformInput *input, s32 view_index, View *view, Rect rect)
+{
+	Diagram *dia = app->diagram;
+
+	// one card, on the focused canvas, else the first one
+	View *home = focused_view(app);
+	if(!home || home->kind != VIEW_CANVAS) home = find_canvas_view(app);
+	if(home != view) return false;
+
+	u32 target = card_target_of(app);
+	if(target != app->card_target) {
+		app->card_target       = target;
+		app->card_dismissed    = 0;
+		app->card_focused      = false;
+		app->card_view.kind    = VIEW_INSPECTOR;
+		app->card_view.cursor  = 0;
+		app->card_view.scroll  = ScrollList{};
+	}
+
+	// NOTE: pressing a node already starts a node drag; get out of the way only once it really moves.
+	// panning keeps the card, it follows the anchor
+	b32 moved    = fabsf(input->mouse_x - app->canvas_press_x) > 3.0f || fabsf(input->mouse_y - app->canvas_press_y) > 3.0f;
+	b32 dragging = app->canvas_drag != CANVAS_DRAG_NONE && app->canvas_drag != CANVAS_DRAG_PAN &&
+	               app->canvas_drag_view == view_index && moved;
+	b32 show     = ui_theme.floating_inspector && target && app->card_dismissed != target && !dragging &&
+	               rect_w(rect) >= 360.0f && rect_h(rect) >= 200.0f;
+
+	//- anchor: the node's screen box, or the edge's label point
+	Rect anchor = {};
+	if(show && !(target & CARD_EDGE_BIT)) {
+		s32 node = (s32)target - 1;
+		DiagramNode *n = &dia->nodes[node];
+		Vec2f a = canvas_w2s(view, rect, n->x, n->y);
+		Vec2f b = canvas_w2s(view, rect, n->x + n->w, n->y + n->h);
+		anchor  = Rect{a.x, a.y, b.x, b.y};
+		if(diagram_node_hidden(dia, node) || diagram_selected_node_count(dia) > 1) show = false;
+	} else if(show) {
+		s32 edge = (s32)(target & ~CARD_EDGE_BIT) - 1;
+		EdgePath path;
+		if(diagram_edge_hidden(dia, edge) || !diagram_edge_route(dia, edge, &path)) show = false;
+		else {
+			Vec2f p = canvas_w2s(view, rect, path.label_pos.x, path.label_pos.y);
+			anchor  = Rect{p.x - 4.0f, p.y - 4.0f, p.x + 4.0f, p.y + 4.0f};
+		}
+	}
+	if(show && (anchor.x1 < rect.x0 || anchor.x0 > rect.x1 || anchor.y1 < rect.y0 || anchor.y0 > rect.y1)) show = false;
+	if(!show) {
+		app->card_focused = false;
+		return false;
+	}
+
+	ScratchArena scratch = ScratchGet();
+	Row *rows  = PushArray(scratch.arena, Row, UI_MAX_ROWS);
+	u32  count = card_rows(app, rows, UI_MAX_ROWS);
+	scratch_end(&scratch);
+
+	f32 head = UI_ROW_H + 6.0f;
+	f32 foot = UI_FONT_SMALL + 12.0f;
+	f32 w    = Min(CARD_WIDTH, rect_w(rect) - 16.0f);
+	f32 h    = Min(head + (f32)Min(count, (u32)CARD_MAX_ROWS) * UI_ROW_H + foot, rect_h(rect) - 44.0f);
+
+	// right of the anchor, else left of it, else on top of it, always inside the canvas
+	f32 x = anchor.x1 + CARD_GAP;
+	if(x + w > rect.x1 - 8.0f) x = anchor.x0 - CARD_GAP - w;
+	if(x < rect.x0 + 8.0f)     x = Clamp(anchor.x1 + CARD_GAP, rect.x0 + 8.0f, rect.x1 - 8.0f - w);
+	f32 y = Clamp(anchor.y0, rect.y0 + 36.0f, rect.y1 - 8.0f - h);
+
+	app->card_rect = Rect{x, y, x + w, y + h};
+	return true;
+}
+
+internal void card_draw_input(App *app, Rect field)
+{
+	DrawList   *d     = &app->draw;
+	FontSystem *fonts = &app->fonts;
+	String8     text  = ToString8Size(app->input, app->input_size);
+	f32         tw    = font_measure(fonts, FONT_MONO, UI_FONT, text);
+	f32         shift = Max(tw - (rect_w(field) - 14.0f), 0.0f); // keep the caret in view
+
+	draw_rect(d, field, COLOR_BG, 0);
+	draw_border(d, field, COLOR_ACCENT, 0, 1);
+	draw_clip_push(d, rect_shrink(field, 1));
+	f32 x = field.x0 + 6.0f - shift;
+	draw_text(d, fonts, FONT_MONO, UI_FONT, x, ui_baseline(app, FONT_MONO, UI_FONT, field.y0, rect_h(field)), text, COLOR_TEXT);
+	draw_rect(d, Rect{x + tw + 1.0f, field.y0 + 4.0f, x + tw + 2.5f, field.y1 - 4.0f}, COLOR_ACCENT, 0);
+	draw_clip_pop(d);
+	app->edit_drawn = true;
+}
+
+internal void card_draw(App *app, PlatformInput *input, s32 panel, Rect canvas, b32 owns_mouse)
+{
+	DrawList    *d       = &app->draw;
+	FontSystem  *fonts   = &app->fonts;
+	Diagram     *dia     = app->diagram;
+	View        *cv      = &app->card_view;
+	Rect         box     = app->card_rect;
+	b32          editing = (app->overlay == UI_OVERLAY_EDIT && app->edit_inline);
+	// NOTE: clicks only count when the card was under the mouse before the canvas handled it, else a
+	// click that just selected a node could land on that node's freshly placed card too
+	b32          live    = (app->overlay == UI_OVERLAY_NONE) && owns_mouse;
+	ScratchArena scratch = ScratchGet();
+
+	Row *rows  = PushArray(scratch.arena, Row, UI_MAX_ROWS);
+	u32  count = card_rows(app, rows, UI_MAX_ROWS);
+	cv->row_count = count;
+	cv->cursor    = count ? Clamp(cv->cursor, 0, (s32)count - 1) : 0;
+
+	f32  row_h = UI_ROW_H;
+	f32  pad   = 10.0f;
+	Rect head  = {box.x0, box.y0, box.x1, box.y0 + row_h + 6.0f};
+	Rect foot  = {box.x0, box.y1 - (UI_FONT_SMALL + 12.0f), box.x1, box.y1};
+	Rect body  = {box.x0, head.y1, box.x1, foot.y0};
+	f32  lx    = body.x0 + pad;                     // label column
+	f32  vx    = body.x0 + rect_w(body) * 0.38f;    // value column
+	f32  rx    = body.x1 - pad;                     // right edge of the content
+	b32  over  = owns_mouse && ui_hovered(input, box);
+
+	draw_shadow(d, box, 0x00000099u, 0, 18);
+	draw_rect(d, box, COLOR_PANEL, 0);
+
+	//- header: what this is, and a close button
+	{
+		draw_rect(d, head, COLOR_HEADER, 0);
+		String8 title = {};
+		if(app->card_target & CARD_EDGE_BIT) {
+			DiagramEdge *e = &dia->edges[(app->card_target & ~CARD_EDGE_BIT) - 1];
+			title = ui_format(scratch.arena, "%s  %s  %s", dia->nodes[e->src].name, edge_kind_symbol(e->kind), dia->nodes[e->dst].name);
+		} else {
+			DiagramNode *n = &dia->nodes[app->card_target - 1];
+			title = (n->parent >= 0) ? ui_format(scratch.arena, "%s  in %s", node_kind_badge(n->kind), dia->nodes[n->parent].name)
+			                         : str8((char *)node_kind_badge(n->kind));
+		}
+		Rect close = {head.x1 - rect_h(head), head.y0, head.x1, head.y1};
+		b32  hot   = live && ui_hovered(input, close);
+		if(hot) {
+			draw_rect(d, close, COLOR_HOVER, 0);
+			app->canvas_cursor = PLATFORM_CURSOR_POINTER;
+			if(ButtonPressed(input->mouse[0])) {
+				app->card_dismissed = app->card_target;
+				app->card_focused   = false;
+			}
+		}
+		f32 base = ui_baseline(app, FONT_MONO, UI_FONT_SMALL, head.y0, rect_h(head));
+		draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, lx, base, close.x0 - lx - 4.0f, title, COLOR_TEXT_DIM);
+		f32 cx = (close.x0 + close.x1) * 0.5f, cy = (close.y0 + close.y1) * 0.5f;
+		draw_line(d, cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, 1.2f, hot ? COLOR_TEXT : COLOR_TEXT_DIM);
+		draw_line(d, cx - 4.0f, cy + 4.0f, cx + 4.0f, cy - 4.0f, 1.2f, hot ? COLOR_TEXT : COLOR_TEXT_DIM);
+		draw_rect(d, Rect{head.x0, head.y1 - 1, head.x1, head.y1}, COLOR_PANEL_EDGE, 0);
+	}
+
+	//- rows
+	f32 view_h = Max(rect_h(body), 1.0f);
+	cv->visible_rows = (u32)Max(floorf(view_h / row_h), 1.0f);
+	if(over && input->scroll_y != 0.0f) cv->scroll.target += input->scroll_y * row_h * (f32)ui_theme.scroll_lines;
+
+	// follow the row being edited (a member just added with 'a' sits at the end of its section)
+	if(editing) {
+		for(u32 index = 0; index < count; ++index) {
+			if(!card_row_is_edit(app, &rows[index])) continue;
+			if((s32)index != cv->cursor) {
+				cv->cursor = (s32)index;
+				f32 y = (f32)index * row_h;
+				if(y < cv->scroll.target) cv->scroll.target = y;
+				if(y + row_h > cv->scroll.target + view_h) cv->scroll.target = y + row_h - view_h;
+				cv->scroll.offset = cv->scroll.target; // jump, the field has to be on screen this frame
+			}
+			break;
+		}
+	}
+	scroll_update(&cv->scroll, (f32)count * row_h, view_h, app->dt, &app->animating);
+
+	u32  first      = (u32)Max(floorf(cv->scroll.offset / row_h), 0.0f);
+	u32  last       = Min(count, first + cv->visible_rows + 2);
+	Rect edit_field = {};
+	Cells cells;
+
+	draw_clip_push(d, body);
+	for(u32 index = first; index < last; ++index) {
+		Row *row  = &rows[index];
+		f32  y    = body.y0 + (f32)index * row_h - cv->scroll.offset;
+		Rect r    = {body.x0, y, body.x1, y + row_h};
+		b32  hov  = live && over && ui_hovered(input, rect_intersect(r, body));
+		b32  sel  = app->card_focused && (s32)index == cv->cursor;
+		b32  edit = editing && card_row_is_edit(app, row);
+		f32  base = ui_baseline(app, FONT_REGULAR, UI_FONT, y, row_h);
+		f32  mono = ui_baseline(app, FONT_MONO, UI_FONT, y, row_h);
+		Rect hit  = {};  // the row's small button: + on a section, x on a member
+		s32  dir  = 0;   // choice fields: which arrow the mouse is on
+
+		view_cells(app, cv, row, &cells, scratch.arena);
+		if(sel)      draw_rect(d, r, COLOR_SELECTED, 0);
+		else if(hov) draw_rect(d, r, COLOR_HOVER, 0);
+
+		switch(row->kind) {
+			case ROW_INSP_FIELD: {
+				b32 action = (row->a == INSP_N_ADD_SECTION);
+				draw_text_fit(d, fonts, FONT_REGULAR, UI_FONT, lx, base, (action ? rx : vx - 8.0f) - lx, cells.text[0], action ? COLOR_TEXT_FAINT : COLOR_TEXT_DIM);
+				if(action) break;
+				if(edit) {
+					edit_field = Rect{vx - 6.0f, y + 2.0f, rx + 4.0f, y + row_h - 2.0f};
+				} else if(card_field_is_choice(row->a)) {
+					// < value >: the arrows step back and forth, the value steps forward
+					u32 arrow = (hov || sel) ? COLOR_TEXT : COLOR_TEXT_FAINT;
+					draw_text(d, fonts, FONT_MONO, UI_FONT, vx, mono, str8("<"), arrow);
+					draw_text(d, fonts, FONT_MONO, UI_FONT, rx - 8.0f, mono, str8(">"), arrow);
+					draw_text_fit(d, fonts, FONT_MONO, UI_FONT, vx + 16.0f, mono, rx - vx - 28.0f, cells.text[1], COLOR_TEXT);
+					if(hov) dir = (input->mouse_x >= vx - 4.0f && input->mouse_x < vx + 14.0f) ? -1 : 1;
+				} else {
+					f32 x = vx;
+					if(cells.has_swatch) {
+						f32  side = Min(row_h - 10.0f, 12.0f);
+						Rect sw   = {x, y + (row_h - side) * 0.5f, x + side, y + (row_h + side) * 0.5f};
+						draw_rect(d, sw, cells.swatch, 0);
+						draw_border(d, sw, COLOR_PANEL_EDGE, 0, 1);
+						x += side + 7.0f;
+					}
+					b32 empty = cells.text[1].size == 0;
+					draw_text_fit(d, fonts, FONT_MONO, UI_FONT, x, mono, rx - x, empty ? str8("-") : cells.text[1], empty ? COLOR_TEXT_FAINT : COLOR_TEXT);
+				}
+			} break;
+
+			case ROW_SECTION: {
+				NodeSection *s = &dia->sections[row->a];
+				draw_text(d, fonts, FONT_MONO, UI_FONT, lx, mono, str8(s->collapsed ? "+" : "-"), COLOR_TEXT_DIM);
+				if(edit) {
+					edit_field = Rect{lx + 14.0f, y + 2.0f, rx + 4.0f, y + row_h - 2.0f};
+					break;
+				}
+				draw_text_fit(d, fonts, FONT_SEMIBOLD, UI_FONT_SMALL, lx + 16.0f, ui_baseline(app, FONT_SEMIBOLD, UI_FONT_SMALL, y, row_h), vx - lx - 20.0f, str8(s->title), COLOR_TEXT_DIM);
+				if(hov || sel) {
+					hit = Rect{rx - row_h + 6.0f, y, rx + 6.0f, y + row_h};
+					b32 on = hov && ui_hovered(input, hit);
+					if(on) draw_rect(d, hit, COLOR_HOVER, 0);
+					f32 cx = (hit.x0 + hit.x1) * 0.5f, cy = y + row_h * 0.5f;
+					draw_line(d, cx - 4.0f, cy, cx + 4.0f, cy, 1.2f, on ? COLOR_ACCENT : COLOR_TEXT_DIM);
+					draw_line(d, cx, cy - 4.0f, cx, cy + 4.0f, 1.2f, on ? COLOR_ACCENT : COLOR_TEXT_DIM);
+					draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, vx, mono, hit.x0 - vx - 4.0f, str8("a: add"), COLOR_TEXT_FAINT);
+				} else {
+					draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, vx, mono, rx - vx, cells.text[1], COLOR_TEXT_FAINT);
+				}
+			} break;
+
+			case ROW_MEMBER: {
+				f32 nx = lx + 16.0f;
+				if(edit) {
+					edit_field = Rect{nx - 6.0f, y + 2.0f, rx + 4.0f, y + row_h - 2.0f};
+					break;
+				}
+				f32 right = rx;
+				if(hov || sel) {
+					hit = Rect{rx - row_h + 6.0f, y, rx + 6.0f, y + row_h};
+					b32 on = hov && ui_hovered(input, hit);
+					if(on) draw_rect(d, hit, COLOR_HOVER, 0);
+					f32 cx = (hit.x0 + hit.x1) * 0.5f, cy = y + row_h * 0.5f;
+					draw_line(d, cx - 3.5f, cy - 3.5f, cx + 3.5f, cy + 3.5f, 1.2f, on ? COLOR_TEXT : COLOR_TEXT_FAINT);
+					draw_line(d, cx - 3.5f, cy + 3.5f, cx + 3.5f, cy - 3.5f, 1.2f, on ? COLOR_TEXT : COLOR_TEXT_FAINT);
+					right = hit.x0 - 4.0f;
+				} else if(cells.text[2].size) {
+					f32 bw = Min(font_measure(fonts, FONT_MONO, UI_FONT_SMALL, cells.text[2]) + 8.0f, (rx - vx) * 0.5f);
+					Rect pill = {rx - bw, y + 5.0f, rx, y + row_h - 5.0f};
+					draw_rect(d, pill, COLOR_TAB, 0);
+					draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, pill.x0 + 4.0f, ui_baseline(app, FONT_MONO, UI_FONT_SMALL, y, row_h), bw - 8.0f, cells.text[2], COLOR_TEXT_DIM);
+					right = pill.x0 - 6.0f;
+				}
+				// NOTE: members flow like on the node (name, then its type), they don't use the columns
+				f32 name_w = font_measure(fonts, FONT_MONO, UI_FONT, cells.text[0]);
+				f32 type_w = font_measure(fonts, FONT_MONO, UI_FONT, cells.text[1]);
+				f32 room   = right - nx;
+				f32 fit_n  = (name_w + 10.0f + type_w <= room) ? name_w : Max(room * 0.62f, room - 10.0f - type_w);
+				f32 tx     = nx + draw_text_fit(d, fonts, FONT_MONO, UI_FONT, nx, mono, fit_n, cells.text[0], COLOR_TEXT) + 10.0f;
+				if(tx < right) draw_text_fit(d, fonts, FONT_MONO, UI_FONT, tx, mono, right - tx, cells.text[1], COLOR_TEXT_DIM);
+			} break;
+		}
+
+		if(hov) app->canvas_cursor = PLATFORM_CURSOR_POINTER;
+
+		//- mouse: one click does the obvious thing, no double clicks needed
+		if(hov && ButtonPressed(input->mouse[0])) {
+			app->layout.focused = panel;
+			app->card_focused   = true;
+			cv->cursor          = (s32)index;
+			b32 on_hit = hit.x1 > hit.x0 && ui_hovered(input, hit);
+			if(row->kind == ROW_SECTION) {
+				NodeSection *s = &dia->sections[row->a];
+				if(on_hit) {
+					diagram_push_undo(dia);
+					s32 m = diagram_add_member(dia, (s32)row->a, '+', "new_field", "u32", "");
+					if(m >= 0) start_edit(app, EDIT_MEMBER_LINE, m, "+ new_field : u32");
+				} else if(input->mouse_x < lx + 14.0f) {
+					s->collapsed = !s->collapsed;
+					diagram_measure_node(dia, s->node);
+					++dia->version;
+				} else {
+					view_activate(app, cv, row);
+				}
+			} else if(row->kind == ROW_MEMBER && on_hit) {
+				diagram_push_undo(dia);
+				diagram_delete_member(dia, (s32)row->a);
+				app_message(app, "deleted member  (u to undo)");
+			} else if(dir) {
+				view_adjust(app, cv, row, dir);
+			} else {
+				view_activate(app, cv, row);
+			}
+		}
+	}
+
+	//- the inline edit field, drawn last so it sits on top of its row
+	if(edit_field.x1 > edit_field.x0) {
+		card_draw_input(app, edit_field);
+		// a click anywhere else keeps the text, like leaving a field in any property editor
+		if(ButtonPressed(input->mouse[0]) && !ui_hovered(input, edit_field)) {
+			app->overlay = UI_OVERLAY_NONE;
+			edit_accept(app);
+		}
+	}
+	draw_clip_pop(d);
+
+	f32 content = (f32)count * row_h;
+	if(content > view_h + 0.5f) {
+		f32 thumb_h = Max(view_h * view_h / content, 16.0f);
+		f32 thumb_y = body.y0 + (view_h - thumb_h) * (cv->scroll.offset / (content - view_h));
+		draw_rect(d, Rect{body.x1 - 4, thumb_y, body.x1 - 1, thumb_y + thumb_h}, COLOR_TRACK, 0);
+	}
+
+	//- footer: the keys that work right now
+	{
+		const char *hint = "enter: edit here   I: hide";
+		if(editing)                hint = "enter: save   esc: cancel";
+		else if(app->card_focused) hint = "j/k  h/l: change  enter: edit  a: add  esc";
+		draw_rect(d, Rect{foot.x0, foot.y0, foot.x1, foot.y0 + 1}, COLOR_PANEL_EDGE, 0);
+		draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, lx, ui_baseline(app, FONT_MONO, UI_FONT_SMALL, foot.y0, rect_h(foot)), rx - lx, str8((char *)hint), COLOR_TEXT_FAINT);
+	}
+
+	draw_border(d, box, app->card_focused ? COLOR_FOCUS_EDGE : COLOR_PANEL_EDGE, 0, 1);
+	scratch_end(&scratch);
 }
 
 //- watch-style table rendering (reorderable / resizable / hideable columns, identical to mp3_player)
@@ -2434,6 +2846,7 @@ internal void command_run(App *app)
 internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 {
 	if(app->overlay == UI_OVERLAY_NONE) return;
+	if(app->overlay == UI_OVERLAY_EDIT && app->edit_inline && app->edit_drawn) return;
 	DrawList    *d       = &app->draw;
 	FontSystem  *fonts   = &app->fonts;
 	Diagram     *dia     = app->diagram;
@@ -2599,6 +3012,23 @@ internal void delete_selected(App *app)
 	if(del_n || del_e) app_message(app, "deleted %u node(s), %u edge(s)  (u to undo)", del_n, del_e);
 }
 
+// NOTE: the floating inspector takes the keys while it has focus and is on the focused canvas
+internal View *keyboard_view(App *app)
+{
+	View *view = focused_view(app);
+	if(app->card_focused) {
+		if(app->card_visible && view && view->kind == VIEW_CANVAS) return &app->card_view;
+		app->card_focused = false;
+	}
+	return view;
+}
+
+internal u32 keyboard_rows(App *app, View *view, Row *rows)
+{
+	if(!view || view->kind == VIEW_CANVAS) return 0;
+	return (view == &app->card_view) ? card_rows(app, rows, UI_MAX_ROWS) : view_rows(app, view, rows, UI_MAX_ROWS);
+}
+
 internal void ui_keyboard(App *app, PlatformInput *input)
 {
 	if(app->overlay != UI_OVERLAY_NONE) {
@@ -2609,10 +3039,10 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 	if(input->key_count == 0) return;
 
 	Diagram     *dia     = app->diagram;
-	View        *view    = focused_view(app);
+	View        *view    = keyboard_view(app);
 	ScratchArena scratch = ScratchGet();
 	Row         *rows    = PushArray(scratch.arena, Row, UI_MAX_ROWS);
-	u32          count   = (view && view->kind != VIEW_CANVAS) ? view_rows(app, view, rows, UI_MAX_ROWS) : 0;
+	u32          count   = keyboard_rows(app, view, rows);
 
 	for(u32 index = 0; index < input->key_count && app->overlay == UI_OVERLAY_NONE; ++index) {
 		PlatformKeyEvent *event   = &input->keys[index];
@@ -2680,8 +3110,8 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 				}
 			}
 			app->count = 0;
-			view  = focused_view(app);
-			count = (view && view->kind != VIEW_CANVAS) ? view_rows(app, view, rows, UI_MAX_ROWS) : 0;
+			view  = keyboard_view(app);
+			count = keyboard_rows(app, view, rows);
 			continue;
 		}
 
@@ -2689,8 +3119,8 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 		if(sym == XKB_KEY_F1) {
 			app_open_help(app, NULL);
 			app->count = 0;
-			view  = focused_view(app);
-			count = (view && view->kind != VIEW_CANVAS) ? view_rows(app, view, rows, UI_MAX_ROWS) : 0;
+			view  = keyboard_view(app);
+			count = keyboard_rows(app, view, rows);
 			continue;
 		}
 
@@ -2720,6 +3150,41 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 			}
 			app->count = 0;
 			continue;
+		}
+
+		//- floating inspector: esc / tab give the keys back to the canvas
+		if(view == &app->card_view) {
+			b32 handled = true;
+			if(sym == XKB_KEY_Escape || sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
+				app->card_focused = false;
+			} else if(sym == XKB_KEY_I) {
+				app->settings.floating_inspector = false;
+				app->card_focused = false;
+				app_message(app, "floating inspector: off  (I brings it back)");
+			} else if((sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) && row && row->kind == ROW_MEMBER) {
+				diagram_push_undo(dia);
+				diagram_delete_member(dia, (s32)row->a);
+				app_message(app, "deleted member  (u to undo)");
+			} else if((sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) && row && row->kind == ROW_SECTION) {
+				diagram_push_undo(dia);
+				diagram_delete_section(dia, (s32)row->a);
+				app_message(app, "deleted section  (u to undo)");
+			} else if(sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) {
+				// NOTE: never delete the whole node from inside its own inspector
+			} else if(row && row->kind == ROW_SECTION && (sym == XKB_KEY_h || sym == XKB_KEY_Left || sym == XKB_KEY_l || sym == XKB_KEY_Right)) {
+				NodeSection *sec = &dia->sections[row->a];
+				sec->collapsed   = (sym == XKB_KEY_h || sym == XKB_KEY_Left);
+				diagram_measure_node(dia, sec->node);
+				++dia->version;
+			} else {
+				handled = false;
+			}
+			if(handled) {
+				app->count = 0;
+				view  = keyboard_view(app);
+				count = keyboard_rows(app, view, rows);
+				continue;
+			}
 		}
 
 		//- global non-ctrl shortcuts
@@ -2797,7 +3262,13 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 						diagram_measure_node(dia, app->active_node);
 					}
 					break;
-				case XKB_KEY_Return: case XKB_KEY_i:
+				case XKB_KEY_I:
+					app->settings.floating_inspector = !app->settings.floating_inspector;
+					app_message(app, "floating inspector: %s", app->settings.floating_inspector ? "on" : "off");
+					break;
+				case XKB_KEY_Return: case XKB_KEY_KP_Enter: case XKB_KEY_i:
+					// enter steps into the floating inspector when it is up, i always renames
+					if(sym != XKB_KEY_i && app->card_visible) { app->card_focused = true; break; }
 					if(app->active_node >= 0 && dia->nodes[app->active_node].alive) start_edit(app, EDIT_NODE_NAME, app->active_node, dia->nodes[app->active_node].name);
 					else if(app->active_edge >= 0 && dia->edges[app->active_edge].alive) start_edit(app, EDIT_EDGE_LABEL, app->active_edge, dia->edges[app->active_edge].label);
 					break;
@@ -2885,8 +3356,8 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 			}
 		}
 		app->count = 0;
-		view  = focused_view(app);
-		count = (view && view->kind != VIEW_CANVAS) ? view_rows(app, view, rows, UI_MAX_ROWS) : 0;
+		view  = keyboard_view(app);
+		count = keyboard_rows(app, view, rows);
 	}
 	scratch_end(&scratch);
 }
@@ -2944,6 +3415,9 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 
 	Rect panels = {UI_GAP, UI_GAP, w - UI_GAP, h - UI_GAP};
 	layout_compute(&app->layout, app->layout.root, panels);
+
+	app->card_visible = false;
+	app->edit_drawn   = false;
 
 	u64 t_panels = time_now_ns();
 	draw_panels(app, &input);

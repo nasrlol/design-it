@@ -539,8 +539,11 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	draw_rect(d, rect, COLOR_BG, 0);
 	draw_canvas_grid(app, view, rect);
 
+	//- the floating inspector claims its rect before the diagram sees the mouse
+	b32 over_card = card_place(app, input, vi, view, rect) && ui_hovered(input, app->card_rect);
+
 	//- mouse interaction on canvas
-	b32 over = ui_hovered(input, rect) && !modal && app->drag_view < 0 && app->resize_panel < 0;
+	b32 over = ui_hovered(input, rect) && !modal && !over_card && app->drag_view < 0 && app->resize_panel < 0;
 	Vec2f mworld = canvas_s2w(view, rect, input->mouse_x, input->mouse_y);
 	if(over) {
 		app->canvas_last_wx = mworld.x;
@@ -552,6 +555,10 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	b32  over_mm = ui_theme.show_minimap && ui_hovered(input, mm_rect);
 
 	if(over && !over_mm) {
+		if(ButtonPressed(input->mouse[0]) || ButtonPressed(input->mouse[1]) || ButtonPressed(input->mouse[2])) {
+			app->canvas_press_x = input->mouse_x;
+			app->canvas_press_y = input->mouse_y;
+		}
 		// Wheel zoom to cursor (or horizontal pan)
 		if(input->scroll_y != 0.0f || input->scroll_x != 0.0f) {
 			app->layout.focused = panel;
@@ -635,6 +642,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			app->canvas_drag_node = hit_node;
 		} else if(ButtonPressed(input->mouse[0])) {
 			app->layout.focused = panel;
+			app->card_focused   = false;
 			u64 now   = time_now_ns();
 			b32 twice = (now - app->last_click_ns < (u64)ui_theme.double_click_ms * 1000000ull) &&
 			            fabsf(input->mouse_x - app->last_click_x) < 5.0f && fabsf(input->mouse_y - app->last_click_y) < 5.0f;
@@ -648,7 +656,12 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				app->canvas_drag_last_wx = mworld.x;
 				app->canvas_drag_last_wy = mworld.y;
 			} else if(port_node >= 0) {
+				if(!dia->nodes[port_node].selected) {
+					diagram_clear_selection(dia);
+					dia->nodes[port_node].selected = true;
+				}
 				app->active_node      = port_node;
+				app->active_edge      = -1;
 				app->canvas_drag      = CANVAS_DRAG_CONNECT;
 				app->canvas_drag_view = vi;
 				app->canvas_drag_node = port_node;
@@ -681,16 +694,12 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 						diagram_clear_selection(dia);
 						hn->selected = true;
 					}
-					app->active_node = hit_node;
+					app->active_node    = hit_node;
+					app->card_dismissed = 0; // clicking it again brings a closed card back
 					app->active_edge = -1;
 					if(twice) {
 						// double-click opens inline rename!
-						app->edit_kind  = EDIT_NODE_NAME;
-						app->edit_index = hit_node;
-						app->overlay        = UI_OVERLAY_EDIT;
-						app->overlay_opened = true;
-						snprintf(app->input, sizeof(app->input), "%s", hn->name);
-						app->input_size = (u32)strlen(app->input);
+						start_edit(app, EDIT_NODE_NAME, hit_node, hn->name);
 						now = 0;
 					} else {
 						diagram_push_undo(dia);
@@ -704,15 +713,11 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			} else if(hit_edge >= 0) {
 				if(!(input->mods & PLATFORM_MOD_SHIFT)) diagram_clear_selection(dia);
 				dia->edges[hit_edge].selected = true;
-				app->active_edge = hit_edge;
+				app->active_edge    = hit_edge;
+				app->card_dismissed = 0;
 				app->active_node = -1;
 				if(twice) {
-					app->edit_kind      = EDIT_EDGE_LABEL;
-					app->edit_index     = hit_edge;
-					app->overlay        = UI_OVERLAY_EDIT;
-					app->overlay_opened = true;
-					snprintf(app->input, sizeof(app->input), "%s", dia->edges[hit_edge].label);
-					app->input_size = (u32)strlen(app->input);
+					start_edit(app, EDIT_EDGE_LABEL, hit_edge, dia->edges[hit_edge].label);
 					now = 0;
 				}
 			} else {
@@ -818,7 +823,9 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				app->canvas_cursor = PLATFORM_CURSOR_CROSSHAIR;
 				if(!held) {
 					s32 target = diagram_hit_test_node(dia, mworld.x, mworld.y);
-					if(target >= 0 && app->canvas_drag_node >= 0) {
+					// NOTE: a click on a port without dragging is not a request for a self loop
+					b32 moved = fabsf(input->mouse_x - app->canvas_press_x) > 3.0f || fabsf(input->mouse_y - app->canvas_press_y) > 3.0f;
+					if(target >= 0 && app->canvas_drag_node >= 0 && (target != app->canvas_drag_node || moved)) {
 						diagram_push_undo(dia);
 						s32 ei = diagram_add_edge(dia, app->canvas_drag_node, target, (EdgeKind)app->canvas_connect_kind, "");
 						if(ei >= 0) {
@@ -941,5 +948,11 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	}
 
 	// Minimap (bottom-right)
-	draw_canvas_minimap(app, input, view, rect, modal);
+	draw_canvas_minimap(app, input, view, rect, modal || over_card);
+
+	// Floating inspector, on top of everything on the canvas, placed from this frame's final state
+	if(card_place(app, input, vi, view, rect)) {
+		app->card_visible = true;
+		card_draw(app, input, panel, rect, over_card);
+	}
 }

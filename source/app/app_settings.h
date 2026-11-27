@@ -83,6 +83,7 @@ struct Settings {
 	b32 show_edge_labels;
 	b32 show_shadows;
 	b32 smart_guides;
+	b32 floating_inspector;
 	u32 port_visibility; // PortVis
 	u32 default_routing; // EdgeRouting (1..3)
 	u32 focus_hops;      // 1 or 2

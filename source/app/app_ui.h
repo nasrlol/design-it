@@ -216,6 +216,7 @@ struct App {
 	f32            canvas_marquee_x0, canvas_marquee_y0, canvas_marquee_x1, canvas_marquee_y1;
 	f32            canvas_last_wx, canvas_last_wy; // last world mouse pos (for 'a' add node at cursor)
 	b32            canvas_space_held;
+	f32            canvas_press_x, canvas_press_y; // where the last canvas button press started
 	u32            canvas_cursor;
 
 	//- vim state
@@ -236,7 +237,18 @@ struct App {
 	u32            result_count;
 	s32            result_cursor;
 	EditTargetKind edit_kind;
-	s32            edit_index; // node / edge / section / member / setting index
+	s32            edit_index;  // node / edge / section / member / setting index
+	b32            edit_inline; // drawn inside the floating inspector's row instead of the modal box
+	b32            edit_drawn;  // the card drew the inline field this frame (else draw_overlay falls back)
+
+	//- floating inspector: the Inspector's rows in a small card next to the selection on the canvas.
+	// card_view is never in the layout, it only owns a cursor and a scroll.
+	View card_view;
+	Rect card_rect;      // this frame's screen rect, valid while card_visible
+	b32  card_visible;
+	b32  card_focused;   // keys go to the card: enter on the canvas, esc / tab leave
+	u32  card_target;    // node + 1, or (edge + 1) | CARD_EDGE_BIT. a change resets the cursor
+	u32  card_dismissed; // target closed with the x, stays closed until the selection changes
 
 	//- panel & column mouse state
 	s32 column_drag_view;
@@ -273,6 +285,11 @@ internal void app_message(App *app, const char *format, ...);
 internal void app_apply_settings(App *app);
 internal void canvas_fit_view(App *app, View *view, b32 selection_only);
 internal void canvas_pan_to_node(App *app, View *view, s32 node_index);
+internal void start_edit(App *app, EditTargetKind kind, s32 index, const char *initial);
+internal b32  card_place(App *app, PlatformInput *input, s32 view_index, View *view, Rect rect);
+internal void card_draw(App *app, PlatformInput *input, s32 panel, Rect canvas, b32 owns_mouse);
+
+#define CARD_EDGE_BIT 0x80000000u
 
 //- hot reload abi
 typedef void DesignUiFrame(App *app, PlatformInput *input, int wake_fd);
