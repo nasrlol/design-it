@@ -169,7 +169,7 @@ if /i "%TOOLCHAIN%"=="clang" (
 	rem NOTE: a vcpkg freetype with its default features also needs these, link what's there
 	for %%l in (zlib bz2 libpng16 brotlidec brotlicommon) do if exist "!DEPS_DIR!\lib\%%l.lib" set LIBS=!LIBS! "!DEPS_DIR!\lib\%%l.lib"
 ) else (
-	set LIBS=!LIBS! -static -static-libgcc -static-libstdc++
+	set LIBS=!LIBS! -lpthread -static -static-libgcc -static-libstdc++
 )
 
 rem - shaders

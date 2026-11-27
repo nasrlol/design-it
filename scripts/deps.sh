@@ -61,8 +61,11 @@ cmake -S "${WORK}/freetype-${FREETYPE_VERSION}" -B "${WORK}/build-freetype" -G "
 	-DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON "$@" >/dev/null
 cmake --build "${WORK}/build-freetype" --target install >/dev/null
 
+# NOTE: freetype is named explicitly, a cross toolchain file re-roots CMAKE_PREFIX_PATH into the sysroot
 echo "building harfbuzz ${HARFBUZZ_VERSION} (static, freetype only)"
 cmake -S "${WORK}/harfbuzz-${HARFBUZZ_VERSION}" -B "${WORK}/build-harfbuzz" -G "$GENERATOR" $COMMON \
+	-DFREETYPE_LIBRARY="${PREFIX}/lib/libfreetype.a" -DFREETYPE_INCLUDE_DIR_ft2build="${PREFIX}/include/freetype2" \
+	-DFREETYPE_INCLUDE_DIR_freetype2="${PREFIX}/include/freetype2" \
 	-DHB_HAVE_FREETYPE=ON -DHB_HAVE_GLIB=OFF -DHB_HAVE_GOBJECT=OFF -DHB_HAVE_ICU=OFF -DHB_HAVE_GRAPHITE2=OFF \
 	-DHB_BUILD_SUBSET=OFF -DHB_BUILD_UTILS=OFF "$@" >/dev/null
 cmake --build "${WORK}/build-harfbuzz" --target install >/dev/null
