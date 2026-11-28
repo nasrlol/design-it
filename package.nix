@@ -7,7 +7,7 @@
 
 stdenv.mkDerivation {
   pname = "design-it";
-  version = "0.1.0";
+  version = "0.3.0";
 
   # NOTE: the local build/ dir never goes into the store
   src = lib.cleanSourceWith {

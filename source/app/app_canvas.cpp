@@ -1448,8 +1448,8 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					b32 moved = fabsf(input->mouse_x - app->canvas_press_x) > 3.0f || fabsf(input->mouse_y - app->canvas_press_y) > 3.0f;
 					b32 from_line = app->canvas_drag_node >= 0 && node_kind_is_lifeline(dia->nodes[app->canvas_drag_node].kind);
 					if(from_line && (target < 0 || !node_kind_is_lifeline(dia->nodes[target].kind))) {
-						s32 near = nearest_lifeline(dia, mworld.x, mworld.y, 40.0f / Max(view->cam_zoom, 0.2f));
-						if(near >= 0) target = near;
+						s32 nearest = nearest_lifeline(dia, mworld.x, mworld.y, 40.0f / Max(view->cam_zoom, 0.2f));
+						if(nearest >= 0) target = nearest;
 					}
 					if(target >= 0 && app->canvas_drag_node >= 0 && (target != app->canvas_drag_node || moved)) {
 						diagram_push_undo(dia);
