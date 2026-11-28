@@ -68,6 +68,7 @@ internal void win32_window_request_frame(PlatformWindow *window);
 internal void win32_window_cancel_frame(PlatformWindow *window);
 internal b32  win32_window_frame_ready(PlatformWindow *window);
 internal void win32_window_set_cursor(PlatformWindow *window, PlatformCursor cursor);
+internal void win32_window_set_title(PlatformWindow *window, const char *title);
 internal void    win32_clipboard_set(PlatformWindow *window, const char *data, u64 size);
 internal String8 win32_clipboard_get(PlatformWindow *window, Arena *arena);
 #define PlatformClipboardSet(window, data, size) win32_clipboard_set(window, data, size)
@@ -87,6 +88,7 @@ internal String8 win32_clipboard_get(PlatformWindow *window, Arena *arena);
 #define PlatformWindowFrameReady(window)                                 win32_window_frame_ready(window)
 #define PlatformWindowIsLayer(window)                                    ((window)->win32.is_layer)
 #define PlatformWindowSetCursor(window, cursor)                          win32_window_set_cursor(window, cursor)
+#define PlatformWindowSetTitle(window, title)                            win32_window_set_title(window, title)
 #define PlatformWindowSuspended(window)                                  ((window)->win32.suspended)
 #define PlatformWindowSurfaceSource(window)                              (VulkanSurfaceSource{VK_SURFACE_SOURCE_WIN32, (void *)(window)->win32.instance, (void *)(window)->win32.hwnd})
 #define PlatformWindowUiScale(window)                                    ((f32)(window)->win32.dpi / (96.0f * (f32)(window)->win32.scale))

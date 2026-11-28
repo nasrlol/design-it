@@ -572,6 +572,14 @@ internal void x11_window_toggle_maximized(PlatformWindow *window)
 	XFlush(state->display);
 }
 
+internal void x11_window_set_title(PlatformWindow *window, const char *title)
+{
+	X11State *state = &window->x11;
+	XStoreName(state->display, state->window, title);
+	XChangeProperty(state->display, state->window, state->net_wm_name, state->utf8_string, 8, PropModeReplace, (const unsigned char *)title, (int)strlen(title));
+	XFlush(state->display);
+}
+
 internal void x11_window_set_cursor(PlatformWindow *window, PlatformCursor cursor)
 {
 	X11State *state = &window->x11;

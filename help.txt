@@ -42,8 +42,9 @@ CONTENTS
 1. GETTING STARTED
 ------------------
 
-  Start design-it with no arguments and it opens a showcase diagram. To
-  start from something else:
+  Start design-it with no arguments and it reopens the file you had open
+  last time (the first time: a showcase diagram). To start from something
+  else:
 
     - drag a .dit / .dit.txt / .mmd / .puml file onto the window (see 2)
     - type :open path/to/file.dit.txt and press Enter
@@ -53,9 +54,9 @@ CONTENTS
   A first diagram in five steps:
 
     1. press :clear Enter              start empty
-    2. move the mouse onto the canvas,
-       press a                         add a node, type a name, Enter
-    3. press a again somewhere else    a second node
+    2. double click the canvas (or
+       press a with the mouse there)   add a node, type a name, Enter
+    3. double click somewhere else     a second node
     4. right-drag from one node onto
        the other                       connect them with an edge
     5. :save my_design.dit.txt Enter   save it as text
@@ -144,6 +145,18 @@ CONTENTS
   Commands can be shortened to any unique prefix and show completions as
   you type. Section 16 lists all of them.
 
+  Typing in any of them (and in place, in the floating inspector):
+    Left / Right            move a character (Ctrl or Alt: a word)
+    Home / End, Ctrl+a / e  to the start / end
+    Backspace / Delete      delete a character (Ctrl or Alt: a word)
+    Ctrl+w / Ctrl+u         delete the word before / everything before
+    Ctrl+v                  paste
+
+  The status bar also shows the open file, with [+] while it has unsaved
+  edits (the window title too), and when nothing is happening the keys
+  that matter for what is selected. :messages shows the messages that
+  went by.
+
   Counts: like vim, a number before a key repeats it. 5j moves down five
   rows, 10l pans right ten steps.
 
@@ -151,11 +164,14 @@ CONTENTS
 5. CANVAS: MOUSE
 ----------------
 
-  Left click                 select a node or edge
+  Left click                 select a node or edge (a click inside a
+                             multi selection selects just that one)
   Shift + left click         add to / remove from the selection
-  Left drag on empty space   box select
-  Left drag a node           move it (snaps to the grid when snap is on,
-                             shows alignment guides)
+  Left drag on empty space   box select (with Shift: add to the selection)
+  Double click empty space   add a node there and name it
+  Left drag a node           move it (snaps to the grid when snap is on;
+                             lines up with other nodes' edges and centres
+                             on the way, hold Alt to drag freely)
   Drag the bottom right
   corner of a node           resize it
   Double click a node        rename it
@@ -163,16 +179,23 @@ CONTENTS
   Drag a selected edge's     add a bend there (the dots in the middle of
   segment dots               its segments); drag a square to move a bend,
                              double click a square to remove it
+  Drag a selected edge's end onto another node to reconnect it (the
+  round handles)
   Drag along a lifeline      draw a sequence message (23)
   Click the doc / link mark  in a node header: edit its documentation /
                              open its source link (21)
   Right drag node to node    create an edge (of the current edge tool, e)
-  Drag a port dot            create an edge (port dots show on hover)
+  Drag a port dot            create an edge (the dots in the middle of each
+                             side show when the mouse is on or next to a
+                             node). Only the dot itself starts an edge: a
+                             press further inside the node moves the node
   Middle drag, or right
   drag on empty space        pan
-  Scroll wheel               zoom toward the cursor
-  Shift + wheel /
-  touchpad sideways          pan horizontally
+  Wheel / two finger swipe   scroll: up and down moves vertically,
+                             sideways (or Shift + wheel) horizontally
+  Ctrl + wheel / pinch       zoom toward the cursor
+                             (:set wheel zooms=on makes the plain wheel
+                             zoom again, then Ctrl + wheel scrolls)
   Minimap (bottom right)     click or drag to jump around
   [-] / [+] on a header      collapse / expand that section or module
   The floating inspector     the card next to the selected node or edge
@@ -183,8 +206,14 @@ CONTENTS
 6. CANVAS: KEYBOARD
 -------------------
 
-  h j k l / arrows    pan (with a count: 5l)
-  H J K L             nudge the selected node by one grid step
+  h j k l             pan (with a count: 5l)
+  arrows              move the selection a grid step (Alt: one unit);
+                      pan when nothing is selected. Taps in a row undo
+                      as one step
+  H J K L             move the selection a grid step
+  Ctrl+a              select all
+  Ctrl+d              duplicate the selection (with the edges between)
+  Ctrl+s              save
   + / -               zoom in / out
   0                   zoom 100%
   f                   fit the whole diagram
@@ -200,7 +229,8 @@ CONTENTS
   D                   duplicate the selected node
   gx / gf             open the node's source link online / in your editor
   dd / Delete         delete the selection
-  u / Ctrl+r          undo / redo (Ctrl+z also undoes)
+  u / Ctrl+r          undo / redo (Ctrl+z also undoes); the status bar
+                      says what changed back ("undid: moved 3 nodes")
   e                   cycle the edge tool (-> ..> -|> ..|> *-> o-> ...)
   r                   cycle default routing: orthogonal, straight, bezier
   L                   automatic layout (layered)
@@ -399,6 +429,17 @@ CONTENTS
   text. Exporting without a window: design-it file.dit.txt --export=out.svg
   (also .mmd .puml .dit.txt); --export=out.png needs a display.
 
+  :w [file]                same as :save; Ctrl+S too
+  :wq / :x                 save and quit
+  :q                       quit; refuses while there are unsaved edits
+  :q!                      quit anyway
+
+  Unsaved edits are never just lost: when the window closes (or :q!)
+  with unsaved edits, a copy is kept, and the next start says so.
+  :recover brings it back under its file's name, still unsaved; a clean
+  exit without recovering drops it. The copy lives next to the settings
+  (${XDG_DATA_HOME:-~/.local/share}/design-it/recovery.dit.txt).
+
   Reloading (like revert-buffer):
   :e                       reload the open file; refuses with unsaved edits
   :e! / :revert            reload it anyway, dropping the edits (u undoes)
@@ -483,6 +524,10 @@ CONTENTS
                                  (or scan a folder)
   :import <file>                 merge a file into this diagram
   :save [file]                   save (.dit binary, otherwise text)
+  :w [file] / :wq / :x           save / save and quit (Ctrl+S saves)
+  :q / :q!                       quit (refuses with unsaved edits) / anyway
+  :recover                       the unsaved edits of the last session
+  :messages                      the message history
   :e [file] / :e! / :revert      reload the open file (or open one)
   :export <file> [opt]           .svg .png [scale] .mmd [style] .md .puml
   :doc                           edit the documentation (21)
@@ -510,7 +555,6 @@ CONTENTS
   :zoom <0.6 - 3>                interface size
   :columns                       show hidden table columns again
   :reset                         default panel layout
-  :q                             quit (settings and layout are saved)
 
 
 17. SETTINGS AND COLOR SCHEMES

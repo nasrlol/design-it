@@ -648,6 +648,12 @@ extern "C" void macos_window_toggle_maximized(PlatformWindow *window)
 	if(mac_window && !window->mac.is_layer) [mac_window zoom:nil];
 }
 
+extern "C" void macos_window_set_title(PlatformWindow *window, const char *title)
+{
+	(void)window;
+	if(mac_window) [mac_window setTitle:[NSString stringWithUTF8String:title]];
+}
+
 // NOTE: window == NULL re-applies the current cursor (cursorUpdate)
 extern "C" void macos_window_set_cursor(PlatformWindow *window, u32 cursor)
 {

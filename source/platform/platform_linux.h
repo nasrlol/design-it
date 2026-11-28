@@ -32,6 +32,7 @@ internal void                linux_window_request_frame(PlatformWindow *window);
 internal void                linux_window_cancel_frame(PlatformWindow *window);
 internal b32                 linux_window_frame_ready(PlatformWindow *window);
 internal void                linux_window_set_cursor(PlatformWindow *window, PlatformCursor cursor);
+internal void                linux_window_set_title(PlatformWindow *window, const char *title);
 internal u64                 linux_window_last_frame_done(PlatformWindow *window);
 internal u64                 linux_window_frame_requested(PlatformWindow *window);
 internal b32                 linux_window_is_layer(PlatformWindow *window);
@@ -55,6 +56,7 @@ internal String8             linux_clipboard_get(PlatformWindow *window, Arena *
 #define PlatformWindowFrameReady(window)                                 linux_window_frame_ready(window)
 #define PlatformWindowIsLayer(window)                                    linux_window_is_layer(window)
 #define PlatformWindowSetCursor(window, cursor)                          linux_window_set_cursor(window, cursor)
+#define PlatformWindowSetTitle(window, title)                            linux_window_set_title(window, title)
 #define PlatformWindowSuspended(window)                                  linux_window_suspended(window)
 #define PlatformWindowUiScale(window)                                    linux_window_ui_scale(window)
 #define PlatformWindowSurfaceSource(window)                              linux_window_surface_source(window)

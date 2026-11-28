@@ -63,6 +63,7 @@ internal void x11_window_close(PlatformWindow *window);
 internal void x11_window_begin_move(PlatformWindow *window);
 internal void x11_window_toggle_maximized(PlatformWindow *window);
 internal void x11_window_set_cursor(PlatformWindow *window, PlatformCursor cursor);
+internal void x11_window_set_title(PlatformWindow *window, const char *title);
 internal void    x11_clipboard_set(PlatformWindow *window, const char *data, u64 size);
 internal String8 x11_clipboard_get(PlatformWindow *window, Arena *arena);
 

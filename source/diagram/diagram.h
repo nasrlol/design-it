@@ -240,6 +240,7 @@ struct Diagram {
 	DiagramSnapshot  undo_ring[DIAGRAM_UNDO_LEVELS];
 	u32              undo_head;
 	u32              undo_count;
+	char             undo_what[96];   // what the last undo / redo changed ("moved 3 nodes")
 	u32              redo_count;
 
 	//- stats for profiler view

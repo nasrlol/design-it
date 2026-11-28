@@ -130,6 +130,7 @@ struct Layout {
 };
 
 #define UI_LAYOUT_VERSION 2
+#define UI_MESSAGE_LOG    64
 
 //- overlays & canvas interactions
 
@@ -139,6 +140,7 @@ typedef enum UIOverlay {
 	UI_OVERLAY_COMMAND, // ':' command bar with live completion
 	UI_OVERLAY_EDIT,    // inline text edit for inspector / settings / node rename
 	UI_OVERLAY_DOC,     // multi-line documentation editor
+	UI_OVERLAY_MESSAGES,// :messages, the message history
 } UIOverlay;
 
 typedef enum EditTargetKind {
@@ -172,6 +174,7 @@ typedef enum CanvasDragMode {
 	CANVAS_DRAG_MINIMAP,
 	CANVAS_DRAG_BEND,     // moving one bend (waypoint) of the selected edge
 	CANVAS_DRAG_MESSAGE,  // moving a sequence message up / down
+	CANVAS_DRAG_ENDPOINT, // dragging the selected edge's src (canvas_drag_bend 1) or dst (2) end to another node
 } CanvasDragMode;
 
 typedef enum DocTargetKind {
@@ -264,6 +267,7 @@ struct App {
 	s32            canvas_drag_node;
 	s32            canvas_hover_node;
 	s32            canvas_hover_edge;
+	s32            canvas_near_node;  // mouse just outside this node's border: its port dots show
 	u32            canvas_connect_kind; // EdgeKind for newly dragged edges
 	f32            canvas_drag_start_x, canvas_drag_start_y;
 	f32            canvas_drag_last_wx, canvas_drag_last_wy;
@@ -297,12 +301,20 @@ struct App {
 	u32  pending;
 	char message[160];
 	u64  message_ns;
+	char message_log[UI_MESSAGE_LOG][160]; // :messages, a ring
+	u32  message_log_total;
+
+	//- session: window title, nudge undo grouping, the recovery copy of unsaved edits
+	char title_last[256];
+	u64  nudge_ns;
+	b32  recovery_offered; // told about a recovery copy this run, a clean exit drops it
 
 	//- overlays
 	UIOverlay      overlay;
 	b32            overlay_opened;
 	char           input[512];
 	u32            input_size;
+	u32            input_cursor; // byte offset, kept <= input_size (input_clamp)
 	b32            search_backward;
 	char           last_search[64];
 	u32            last_search_size;
@@ -367,6 +379,9 @@ internal void app_apply_settings(App *app);
 internal void canvas_fit_view(App *app, View *view, b32 selection_only);
 internal void canvas_pan_to_node(App *app, View *view, s32 node_index);
 internal void start_edit(App *app, EditTargetKind kind, s32 index, const char *initial);
+internal void canvas_move_selection(App *app, f32 dx, f32 dy);
+internal s32  canvas_add_node_at(App *app, f32 wx, f32 wy);
+internal u32  app_insert_dsl(App *app, String8 text, b32 at_mouse, f32 wx, f32 wy);
 internal b32  card_place(App *app, PlatformInput *input, s32 view_index, View *view, Rect rect);
 internal void card_draw(App *app, PlatformInput *input, s32 panel, Rect canvas, b32 owns_mouse);
 internal void doc_edit_open(App *app, DocTargetKind kind, s32 index);

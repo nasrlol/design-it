@@ -48,6 +48,8 @@ internal void app_message(App *app, const char *format, ...)
 	vsnprintf(app->message, sizeof(app->message), format, args);
 	va_end(args);
 	app->message_ns = time_now_ns();
+	snprintf(app->message_log[app->message_log_total % UI_MESSAGE_LOG], sizeof(app->message_log[0]), "%s", app->message);
+	++app->message_log_total;
 }
 
 internal b32 str8_contains_nocase(String8 haystack, const char *needle, u32 needle_size)
@@ -801,6 +803,7 @@ typedef enum InspField {
 
 typedef enum StatusItem {
 	STATUS_MODE,
+	STATUS_FILE,
 	STATUS_MESSAGE,
 	STATUS_SELECTION,
 	STATUS_STATS,
@@ -1090,6 +1093,26 @@ struct Cells {
 	b32     has_swatch;
 	u32     swatch;
 };
+
+internal String8 app_file_label(App *app, Arena *arena);
+
+// NOTE: the status line's idle text: the keys that matter for what is selected right now
+internal const char *status_hint(App *app)
+{
+	Diagram *dia = app->diagram;
+	if(app->overlay == UI_OVERLAY_EDIT)    return "enter: accept  esc: cancel  arrows / home / end: move  ctrl+w: delete word  ctrl+u: clear";
+	if(app->overlay == UI_OVERLAY_COMMAND) return "tab: complete  up / down: pick  enter: run  esc: cancel";
+	if(app->overlay == UI_OVERLAY_SEARCH)  return "up / down: pick  enter: jump  esc: cancel";
+	if(app->overlay == UI_OVERLAY_DOC)     return "esc: save and close";
+	u32 selected = diagram_selected_node_count(dia);
+	if(selected > 1)  return "drag / arrows: move  ctrl+d: duplicate  del: delete  :align left|cx|top|dh ...  yy: copy";
+	if(app->active_node >= 0 && app->active_node < (s32)dia->node_count && dia->nodes[app->active_node].alive)
+		return "i: rename  enter: inspector  arrows: move  right drag / ports: connect  ctrl+d: duplicate  del: delete  :doc";
+	if(app->active_edge >= 0 && app->active_edge < (s32)dia->edge_count && dia->edges[app->active_edge].alive)
+		return "i: label  drag an end: reconnect  drag a dot: bend  e: edge kind  :straighten  del: delete";
+	if(dia->live_nodes == 0) return "double click / a: add node  :open file  :tpl uml  F1: manual";
+	return "double click / a: add node  right drag: connect  /: search  ctrl+a: select all  :cmd  F1: manual";
+}
 
 internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *arena, String8 *dsl_cache = NULL)
 {
@@ -1394,9 +1417,13 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 					out->text[1] = str8((char *)mode);
 					out->bright  = true;
 					break;
+				case STATUS_FILE:
+					out->text[0] = str8("file");
+					out->text[1] = app_file_label(app, arena);
+					break;
 				case STATUS_MESSAGE:
 					out->text[0] = str8("message");
-					out->text[1] = show_msg ? str8(app->message) : str8("a:add  e:edge-kind  L:layout  f:fit  F:focus  /:search  :cmd");
+					out->text[1] = show_msg ? str8(app->message) : str8((char *)status_hint(app));
 					out->dim     = !show_msg;
 					break;
 				case STATUS_SELECTION:
@@ -1448,6 +1475,7 @@ internal void start_edit(App *app, EditTargetKind kind, s32 index, const char *i
 	app->overlay_opened = true;
 	snprintf(app->input, sizeof(app->input), "%s", initial ? initial : "");
 	app->input_size     = (u32)strlen(app->input);
+	app->input_cursor   = app->input_size;
 }
 
 internal void edit_accept(App *app)
@@ -1935,20 +1963,16 @@ internal b32 card_place(App *app, PlatformInput *input, s32 view_index, View *vi
 	return true;
 }
 
+internal f32 input_draw(App *app, FontKind font, f32 size, Rect field, f32 x, f32 base, u32 color);
+
 internal void card_draw_input(App *app, Rect field)
 {
-	DrawList   *d     = &app->draw;
-	FontSystem *fonts = &app->fonts;
-	String8     text  = ToString8Size(app->input, app->input_size);
-	f32         tw    = font_measure(fonts, FONT_MONO, UI_FONT, text);
-	f32         shift = Max(tw - (rect_w(field) - 14.0f), 0.0f); // keep the caret in view
-
+	DrawList *d = &app->draw;
 	draw_rect(d, field, COLOR_BG, 0);
 	draw_border(d, field, COLOR_ACCENT, 0, 1);
+	f32 caret = input_draw(app, FONT_MONO, UI_FONT, rect_shrink(field, 1), field.x0 + 6.0f, ui_baseline(app, FONT_MONO, UI_FONT, field.y0, rect_h(field)), COLOR_TEXT);
 	draw_clip_push(d, rect_shrink(field, 1));
-	f32 x = field.x0 + 6.0f - shift;
-	draw_text(d, fonts, FONT_MONO, UI_FONT, x, ui_baseline(app, FONT_MONO, UI_FONT, field.y0, rect_h(field)), text, COLOR_TEXT);
-	draw_rect(d, Rect{x + tw + 1.0f, field.y0 + 4.0f, x + tw + 2.5f, field.y1 - 4.0f}, COLOR_ACCENT, 0);
+	draw_rect(d, Rect{caret, field.y0 + 4.0f, caret + 1.5f, field.y1 - 4.0f}, COLOR_ACCENT, 0);
 	draw_clip_pop(d);
 	app->edit_drawn = true;
 }
@@ -2732,6 +2756,11 @@ global_variable const CommandDesc ui_commands[] = {
 	{"tpl",     "<arch|ecs|microservices|compiler|uml|sequence|stress>", "load showcase template", 1},
 	{"scan",    "<file_or_dir>",          "scan C/C++ headers into a live diagram",       1},
 	{"save",    "<path.dit|.dit.txt>",    "save diagram (binary or readable DSL)",        1},
+	{"w",       "[file]",                 "save (Ctrl+S)",                                0},
+	{"wq",      "[file]",                 "save and quit (also :x)",                      0},
+	{"q!",      "",                       "quit, dropping unsaved edits (a copy is kept for :recover)", 0},
+	{"recover", "",                       "bring back the unsaved edits of the last session", 0},
+	{"messages","",                       "the message history",                          0},
 	{"open",    "<file>",                 "open .dit / .dit.txt / .mmd / .puml (or scan a folder)", 1},
 	{"e",       "[file]",                 "reload the open file (refuses with unsaved edits), or open one", 0},
 	{"e!",      "",                       "revert: reload the open file, dropping edits (u undoes)", 0},
@@ -2755,7 +2784,7 @@ global_variable const CommandDesc ui_commands[] = {
 	{"reset",   "",                       "reset panel layout to default",                0},
 	{"zoom",    "<0.6-3>",                "set ui zoom",                                  1},
 	{"help",    "[topic]",                "open the manual (F1), jump to a topic",        0},
-	{"q",       "",                       "quit",                                         0},
+	{"q",       "",                       "quit (refuses with unsaved edits)",            0},
 };
 
 typedef struct Completion Completion;
@@ -2851,7 +2880,8 @@ internal void command_accept_completion(App *app, Completion *item)
 	MemCpy(app->input + pos, item->text.data, take);
 	pos += take;
 	if(item->suffix && pos + 1 < sizeof(app->input)) app->input[pos++] = item->suffix;
-	app->input_size    = pos;
+	app->input_size    = pos; // completions replace to the end of the line
+	app->input_cursor  = pos;
 	app->result_cursor = 0;
 }
 
@@ -2913,6 +2943,8 @@ internal u64 app_file_stamp(const char *path)
 	return (mtime ^ ((u64)st.st_size << 40)) | 1;
 }
 
+internal void app_remember_file(App *app);
+
 internal void app_watch_reset(App *app)
 {
 	snprintf(app->watch_path, sizeof(app->watch_path), "%s", app->diagram->file_path);
@@ -2945,7 +2977,7 @@ internal void app_watch_file(App *app)
 	if(now < app->watch_next_ns) return;
 	app->watch_next_ns = now + 500ull * 1000000ull;
 
-	if(strcmp(app->watch_path, dia->file_path) != 0) { app_watch_reset(app); return; } // opened / saved as
+	if(strcmp(app->watch_path, dia->file_path) != 0) { app_watch_reset(app); app_remember_file(app); return; } // opened / saved as
 	if(!dia->file_path[0]) return;
 	u64 stamp = app_file_stamp(dia->file_path);
 	if(stamp == 0 || stamp == app->watch_stamp) return; // gone (mid save?) or unchanged
@@ -2957,6 +2989,132 @@ internal void app_watch_file(App *app)
 		app->watch_stamp = stamp; // say it once per change
 		app_message(app, "%s changed on disk%s, :e! reloads it", dia->file_path, dia->dirty ? " (you have unsaved edits)" : "");
 	}
+}
+
+//- session: saving, safe quit, the last file, a recovery copy of unsaved edits
+
+internal void app_absolute_path(const char *in, char *out, u64 cap)
+{
+#if PLATFORM_WINDOWS
+	if(!_fullpath(out, in, cap)) snprintf(out, cap, "%s", in);
+	for(char *at = out; *at; ++at) if(*at == '\\') *at = '/';
+#else
+	char full[PATH_MAX];
+	if(realpath(in, full)) snprintf(out, cap, "%s", full);
+	else snprintf(out, cap, "%s", in);
+#endif
+}
+
+internal void app_session_file(App *app, const char *name, char *out, u64 cap)
+{
+	snprintf(out, cap, Str8Fmt "/%s", Str8Arg(app->data_dir), name);
+}
+
+// NOTE: so a plain `design-it` reopens it next time
+internal void app_remember_file(App *app)
+{
+	Diagram *dia = app->diagram;
+	if(!dia->file_path[0]) return;
+	char abs[1024], path[1100];
+	app_absolute_path(dia->file_path, abs, sizeof(abs));
+	app_session_file(app, "last_file", path, sizeof(path));
+	FileWrite(str8(abs), str8(path));
+}
+
+internal b32 app_save(App *app, const char *arg)
+{
+	Diagram    *dia  = app->diagram;
+	const char *path = (arg && arg[0]) ? arg : (dia->file_path[0] ? dia->file_path : "diagram.dit.txt");
+	if(!diagram_save_file(dia, path)) { app_message(app, "failed to save %s", path); return false; }
+	app_message(app, "saved %s", path);
+	app_watch_reset(app);
+	app_remember_file(app);
+	return true;
+}
+
+internal void app_quit(App *app, b32 force)
+{
+	if(!force && app->diagram->dirty) {
+		app_message(app, "unsaved edits: :w saves, :wq saves and quits, :q! quits anyway");
+		return;
+	}
+	app->quit = true;
+}
+
+// NOTE: written when the app ends with unsaved edits (window closed, :q!), offered by :recover on
+// the next start. recovery.path holds the file it belonged to (empty: never saved)
+internal void app_write_recovery(App *app)
+{
+	Diagram     *dia     = app->diagram;
+	ScratchArena scratch = ScratchGet();
+	char         path[1100], owner[1100], abs[1024] = {};
+	app_session_file(app, "recovery.dit.txt", path, sizeof(path));
+	app_session_file(app, "recovery.path", owner, sizeof(owner));
+	if(dia->file_path[0]) app_absolute_path(dia->file_path, abs, sizeof(abs));
+	FileWrite(diagram_to_dsl(scratch.arena, dia), str8(path));
+	FileWrite(str8(abs), str8(owner));
+	scratch_end(&scratch);
+}
+
+internal void app_drop_recovery(App *app)
+{
+	ScratchArena scratch = ScratchGet();
+	char         path[1100], owner[1100];
+	app_session_file(app, "recovery.dit.txt", path, sizeof(path));
+	app_session_file(app, "recovery.path", owner, sizeof(owner));
+	FileDelete(scratch.arena, str8(path));
+	FileDelete(scratch.arena, str8(owner));
+	scratch_end(&scratch);
+}
+
+internal b32 app_has_recovery(App *app)
+{
+	char path[1100];
+	app_session_file(app, "recovery.dit.txt", path, sizeof(path));
+	return app_file_stamp(path) != 0;
+}
+
+internal void app_recover(App *app)
+{
+	Diagram     *dia     = app->diagram;
+	ScratchArena scratch = ScratchGet();
+	char         path[1100], owner_path[1100];
+	app_session_file(app, "recovery.dit.txt", path, sizeof(path));
+	app_session_file(app, "recovery.path", owner_path, sizeof(owner_path));
+	if(!app_has_recovery(app)) { app_message(app, "nothing to recover"); scratch_end(&scratch); return; }
+	String8 owner = FileLoad(scratch.arena, str8(owner_path));
+	diagram_push_undo(dia);
+	if(!diagram_load_file(dia, path)) { app_message(app, "could not read the recovery copy (%s)", path); scratch_end(&scratch); return; }
+	// NOTE: back under its own name, still unsaved
+	snprintf(dia->file_path, sizeof(dia->file_path), "%.*s", (int)Min(owner.size, (u64)sizeof(dia->file_path) - 1), owner.size ? (char *)owner.data : "");
+	dia->dirty = true;
+	app_drop_recovery(app);
+	app_refit_canvases(app);
+	app_message(app, "recovered unsaved edits%s%s, :w saves them", dia->file_path[0] ? " of " : "", dia->file_path);
+	scratch_end(&scratch);
+}
+
+// NOTE: "name.dit.txt [+]" for the status line and the window title
+internal String8 app_file_label(App *app, Arena *arena)
+{
+	Diagram    *dia  = app->diagram;
+	const char *name = dia->file_path;
+	for(const char *at = dia->file_path; *at; ++at) if(*at == '/' || *at == '\\') name = at + 1;
+	return ui_format(arena, "%s%s", name[0] ? name : "[no file]", dia->dirty ? " [+]" : "");
+}
+
+internal void app_update_title(App *app)
+{
+	if(!app->window) return;
+	ScratchArena scratch = ScratchGet();
+	String8      label   = app_file_label(app, scratch.arena);
+	char         title[256];
+	snprintf(title, sizeof(title), "%.*s - design-it", (int)label.size, (char *)label.data);
+	if(strcmp(title, app->title_last) != 0) {
+		snprintf(app->title_last, sizeof(app->title_last), "%s", title);
+		PlatformWindowSetTitle(app->window, title);
+	}
+	scratch_end(&scratch);
 }
 
 internal void app_handle_drops(App *app, PlatformInput *input)
@@ -2979,8 +3137,18 @@ internal void command_run(App *app)
 	char *arg = strchr(text, ' ');
 	if(arg) { *arg++ = 0; while(*arg == ' ') ++arg; }
 
-	if(!strcmp(text, "q") || !strcmp(text, "q!") || !strcmp(text, "qa") || !strcmp(text, "wq")) {
-		app->quit = true;
+	if(!strcmp(text, "q") || !strcmp(text, "qa")) {
+		app_quit(app, false);
+	} else if(!strcmp(text, "q!") || !strcmp(text, "qa!")) {
+		app_quit(app, true);
+	} else if(!strcmp(text, "wq") || !strcmp(text, "x")) {
+		if(app_save(app, arg)) app_quit(app, true);
+	} else if(!strcmp(text, "w")) {
+		app_save(app, arg);
+	} else if(!strcmp(text, "recover")) {
+		app_recover(app);
+	} else if(!strcmp(text, "messages") || !strcmp(text, "mes")) {
+		app->overlay = UI_OVERLAY_MESSAGES;
 	} else if((!strcmp(text, "view") || !strcmp(text, "vs") || !strcmp(text, "sp")) && arg && arg[0]) {
 		ViewType type;
 		if(view_resolve(arg, &type)) {
@@ -3068,9 +3236,7 @@ internal void command_run(App *app)
 		for(u32 i = 0; i < UI_MAX_VIEWS; ++i) if(app->layout.views[i].kind == VIEW_CANVAS) app->layout.views[i].cam_fit_pending = true;
 		app_message(app, "scanned %s -> %u nodes, %u edges", arg, found, dia->live_edges);
 	} else if(!strcmp(text, "save")) {
-		const char *path = (arg && arg[0]) ? arg : (dia->file_path[0] ? dia->file_path : "diagram.dit.txt");
-		if(diagram_save_file(dia, path)) { app_message(app, "saved %s", path); app_watch_reset(app); }
-		else app_message(app, "failed to save %s", path);
+		app_save(app, arg);
 	} else if(!strcmp(text, "help")) {
 		app_open_help(app, arg);
 	} else if(!strcmp(text, "e!") || !strcmp(text, "revert")) {
@@ -3206,11 +3372,41 @@ internal void command_run(App *app)
 	}
 }
 
+// NOTE: :messages, oldest at the top, newest at the bottom, as many as fit
+internal void messages_draw(App *app, Rect window)
+{
+	DrawList   *d     = &app->draw;
+	FontSystem *fonts = &app->fonts;
+	u32 total = Min(app->message_log_total, (u32)UI_MESSAGE_LOG);
+	u32 fit   = (u32)Max((rect_h(window) * 0.7f - 40.0f) / UI_ROW_H, 1.0f);
+	u32 shown = Min(total, fit);
+	f32 w     = Min(760.0f, rect_w(window) - 40);
+	f32 h     = 36 + (f32)Max(shown, 1u) * UI_ROW_H + 8;
+	Rect box  = {window.x0 + (rect_w(window) - w) * 0.5f, window.y0 + rect_h(window) * 0.12f, 0, 0};
+	box.x1 = box.x0 + w;
+	box.y1 = box.y0 + h;
+	draw_rect(d, window, 0x00000066u, 0);
+	draw_shadow(d, box, 0x000000AAu, 0, 18);
+	draw_rect(d, box, COLOR_TAB_ACTIVE, 0);
+	draw_border(d, box, COLOR_FOCUS_EDGE, 0, 1);
+	f32 base = ui_baseline(app, FONT_MONO, UI_FONT_SMALL, box.y0, 32);
+	draw_text(d, fonts, FONT_MONO, UI_FONT_SMALL, box.x0 + 14, base, str8("messages  (esc closes)"), COLOR_TEXT_DIM);
+	f32 y = box.y0 + 32;
+	if(!total) draw_text(d, fonts, FONT_REGULAR, UI_FONT, box.x0 + 14, ui_baseline(app, FONT_REGULAR, UI_FONT, y, UI_ROW_H), str8("no messages yet"), COLOR_TEXT_DIM);
+	for(u32 i = 0; i < shown; ++i) {
+		u32 index = app->message_log_total - shown + i;
+		f32 b     = ui_baseline(app, FONT_REGULAR, UI_FONT, y, UI_ROW_H);
+		draw_text_fit(d, fonts, FONT_REGULAR, UI_FONT, box.x0 + 14, b, w - 28, str8(app->message_log[index % UI_MESSAGE_LOG]), i + 1 == shown ? COLOR_TEXT : COLOR_TEXT_DIM);
+		y += UI_ROW_H;
+	}
+}
+
 internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 {
 	if(app->overlay == UI_OVERLAY_NONE) return;
 	if(app->overlay == UI_OVERLAY_DOC) { doc_edit_draw(app, input, window); return; }
 	if(app->overlay == UI_OVERLAY_EDIT && app->edit_inline && app->edit_drawn) return;
+	if(app->overlay == UI_OVERLAY_MESSAGES) { messages_draw(app, window); return; }
 	DrawList    *d       = &app->draw;
 	FontSystem  *fonts   = &app->fonts;
 	Diagram     *dia     = app->diagram;
@@ -3244,15 +3440,13 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 	f32 base = ui_baseline(app, FONT_MONO, size, box.y0, 40);
 	f32 lw   = draw_text(d, fonts, FONT_MONO, size, box.x0 + 14, base, label, COLOR_TEXT_DIM);
 	{
-		// NOTE: clip to the box and scroll left once the text is wider, so the caret stays in view
-		String8 text  = ToString8Size(app->input, app->input_size);
-		Rect    field = {box.x0 + 14 + lw, box.y0, box.x1 - 14, box.y0 + 40};
-		f32     tw    = font_measure(fonts, FONT_MONO, size, text);
-		f32     shift = Max(tw + 9.0f - rect_w(field), 0.0f);
-		f32     x     = field.x0 - shift;
+		// NOTE: clipped to the box, scrolled so the caret stays in view. a block caret at the end,
+		// a thin one inside the text
+		Rect field = {box.x0 + 14 + lw, box.y0, box.x1 - 14, box.y0 + 40};
+		f32  caret = input_draw(app, FONT_MONO, size, field, field.x0, base, COLOR_TEXT);
+		f32  cw    = (app->input_cursor >= app->input_size) ? 8.0f : 1.5f;
 		draw_clip_push(d, field);
-		draw_text(d, fonts, FONT_MONO, size, x, base, text, COLOR_TEXT);
-		draw_rect(d, Rect{x + tw + 1, box.y0 + 11, x + tw + 9, box.y0 + 29}, 0xFFFFFF99u, 0);
+		draw_rect(d, Rect{caret + 1, box.y0 + 11, caret + 1 + cw, box.y0 + 29}, 0xFFFFFF99u, 0);
 		draw_clip_pop(d);
 	}
 
@@ -3305,9 +3499,117 @@ internal View *focused_view(App *app)
 	return view >= 0 ? &app->layout.views[view] : NULL;
 }
 
+//- one line text fields (command bar, search, inline edits): readline style editing
+
+internal void input_clamp(App *app)
+{
+	app->input_size   = Min(app->input_size, (u32)sizeof(app->input) - 1);
+	app->input_cursor = Min(app->input_cursor, app->input_size);
+}
+
+internal u32 input_prev_char(App *app, u32 at)
+{
+	while(at > 0 && ((u8)app->input[--at] & 0xC0) == 0x80) {}
+	return at;
+}
+
+internal u32 input_next_char(App *app, u32 at)
+{
+	if(at < app->input_size) ++at;
+	while(at < app->input_size && ((u8)app->input[at] & 0xC0) == 0x80) ++at;
+	return at;
+}
+
+internal u32 input_prev_word(App *app, u32 at)
+{
+	while(at > 0 && app->input[at - 1] == ' ') --at;
+	while(at > 0 && app->input[at - 1] != ' ') --at;
+	return at;
+}
+
+internal u32 input_next_word(App *app, u32 at)
+{
+	while(at < app->input_size && app->input[at] == ' ') ++at;
+	while(at < app->input_size && app->input[at] != ' ') ++at;
+	return at;
+}
+
+// NOTE: removes [from, to) and leaves the cursor at from
+internal void input_erase(App *app, u32 from, u32 to)
+{
+	if(to <= from) return;
+	MemMove(app->input + from, app->input + to, app->input_size - to);
+	app->input_size  -= to - from;
+	app->input_cursor = from;
+}
+
+internal void input_insert(App *app, const char *text, u32 size)
+{
+	input_clamp(app);
+	u32 take = Min(size, (u32)sizeof(app->input) - 1 - app->input_size);
+	// NOTE: never split a utf-8 sequence when the field is full
+	while(take > 0 && take < size && ((u8)text[take] & 0xC0) == 0x80) --take;
+	MemMove(app->input + app->input_cursor + take, app->input + app->input_cursor, app->input_size - app->input_cursor);
+	MemCpy(app->input + app->input_cursor, text, take);
+	app->input_size   += take;
+	app->input_cursor += take;
+}
+
+// NOTE: arrows / home / end move, ctrl+arrows by words, backspace / delete, ctrl+w / alt+backspace
+// delete a word back, ctrl+u to the start, ctrl+a / ctrl+e like home / end. (ctrl+j / ctrl+k
+// stay the list's up / down)
+internal b32 input_edit_key(App *app, u32 sym, u32 mods)
+{
+	input_clamp(app);
+	b32 ctrl = (mods & PLATFORM_MOD_CTRL) != 0, alt = (mods & PLATFORM_MOD_ALT) != 0;
+	u32 at   = app->input_cursor;
+	switch(sym) {
+		case XKB_KEY_Left:      app->input_cursor = (ctrl || alt) ? input_prev_word(app, at) : input_prev_char(app, at); return true;
+		case XKB_KEY_Right:     app->input_cursor = (ctrl || alt) ? input_next_word(app, at) : input_next_char(app, at); return true;
+		case XKB_KEY_Home:      app->input_cursor = 0; return true;
+		case XKB_KEY_End:       app->input_cursor = app->input_size; return true;
+		case XKB_KEY_BackSpace: input_erase(app, (ctrl || alt) ? input_prev_word(app, at) : input_prev_char(app, at), at); return true;
+		case XKB_KEY_Delete:    input_erase(app, at, (ctrl || alt) ? input_next_word(app, at) : input_next_char(app, at)); return true;
+	}
+	if(ctrl) {
+		switch(sym) {
+			case XKB_KEY_a: app->input_cursor = 0; return true;
+			case XKB_KEY_e: app->input_cursor = app->input_size; return true;
+			case XKB_KEY_b: app->input_cursor = input_prev_char(app, at); return true;
+			case XKB_KEY_f: app->input_cursor = input_next_char(app, at); return true;
+			case XKB_KEY_w: input_erase(app, input_prev_word(app, at), at); return true;
+			case XKB_KEY_u: input_erase(app, 0, at); return true;
+		}
+	}
+	return false;
+}
+
+// NOTE: draws a field's text clipped to it, scrolled so the caret stays in view. returns the caret x
+internal f32 input_draw(App *app, FontKind font, f32 size, Rect field, f32 x, f32 base, u32 color)
+{
+	DrawList   *d     = &app->draw;
+	FontSystem *fonts = &app->fonts;
+	input_clamp(app);
+	String8 text  = ToString8Size(app->input, app->input_size);
+	f32     caret = font_measure(fonts, font, size, ToString8Size(app->input, app->input_cursor));
+	f32     room  = field.x1 - x - 10.0f;
+	f32     shift = Max(caret - room, 0.0f);
+	draw_clip_push(d, field);
+	draw_text(d, fonts, font, size, x - shift, base, text, color);
+	draw_clip_pop(d);
+	return x - shift + caret;
+}
+
 internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 {
 	if(app->overlay == UI_OVERLAY_DOC) { doc_edit_keys(app, input); return; }
+	if(app->overlay == UI_OVERLAY_MESSAGES) {
+		for(u32 index = 0; index < input->key_count; ++index) {
+			u32 sym = input->keys[index].keysym;
+			if(sym == XKB_KEY_Escape || sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_q) app->overlay = UI_OVERLAY_NONE;
+		}
+		return;
+	}
 	for(u32 index = 0; index < input->key_count; ++index) {
 		PlatformKeyEvent *event = &input->keys[index];
 		u32 sym  = event->keysym;
@@ -3325,30 +3627,27 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 			else if(ov == UI_OVERLAY_EDIT) edit_accept(app);
 			return;
 		}
-		if(sym == XKB_KEY_BackSpace) {
-			if(app->input_size == 0 && app->overlay != UI_OVERLAY_EDIT) { app->overlay = UI_OVERLAY_NONE; return; }
-			while(app->input_size > 0) {
-				u8 c = (u8)app->input[--app->input_size];
-				if((c & 0xC0) != 0x80) break;
-			}
-		}
-		if(ctrl && sym == XKB_KEY_u) app->input_size = 0;
+		if(sym == XKB_KEY_BackSpace && app->input_size == 0 && app->overlay != UI_OVERLAY_EDIT) { app->overlay = UI_OVERLAY_NONE; return; }
 		if(ctrl && sym == XKB_KEY_v && app->window) {
 			// NOTE: one line fields: newlines become spaces
 			ScratchArena sc = ScratchGet();
 			String8 paste = PlatformClipboardGet(app->window, sc.arena);
-			for(u64 i = 0; i < paste.size && app->input_size + 1 < sizeof(app->input); ++i) {
+			char   *clean = PushArray(sc.arena, char, paste.size + 1);
+			u32     n     = 0;
+			for(u64 i = 0; i < paste.size; ++i) {
 				char c = (char)paste.data[i];
 				if(c == '\r') continue;
-				app->input[app->input_size++] = (c == '\n' || c == '\t') ? ' ' : c;
+				clean[n++] = (c == '\n' || c == '\t') ? ' ' : c;
 			}
+			input_insert(app, clean, n);
 			scratch_end(&sc);
 			if(app->overlay == UI_OVERLAY_SEARCH) search_update(app);
+			if(app->overlay == UI_OVERLAY_COMMAND) app->result_cursor = 0;
 			continue;
 		}
-		if(ctrl && sym == XKB_KEY_w) {
-			while(app->input_size > 0 && app->input[app->input_size - 1] == ' ') --app->input_size;
-			while(app->input_size > 0 && app->input[app->input_size - 1] != ' ') --app->input_size;
+		if(input_edit_key(app, sym, event->mods)) {
+			if(app->overlay == UI_OVERLAY_COMMAND) app->result_cursor = 0;
+			continue;
 		}
 		if(app->overlay == UI_OVERLAY_COMMAND) {
 			ScratchArena    sc   = ScratchGet();
@@ -3369,12 +3668,68 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 	}
 
 	if(!app->overlay_opened && input->text_size > 0 && !(input->mods & PLATFORM_MOD_CTRL)) {
-		u32 take = Min((u32)sizeof(app->input) - 1 - app->input_size, input->text_size);
-		MemCpy(app->input + app->input_size, input->text, take);
-		app->input_size += take;
+		input_insert(app, (const char *)input->text, input->text_size);
 		if(app->overlay == UI_OVERLAY_COMMAND) app->result_cursor = 0;
 	}
 	if(app->overlay == UI_OVERLAY_SEARCH) search_update(app);
+}
+
+internal void app_undo(App *app)
+{
+	if(diagram_undo(app->diagram)) app_message(app, "undid: %s  (ctrl+r redoes)", app->diagram->undo_what);
+	else app_message(app, "nothing to undo");
+}
+
+internal void app_redo(App *app)
+{
+	if(diagram_redo(app->diagram)) app_message(app, "redid: %s", app->diagram->undo_what);
+	else app_message(app, "nothing to redo");
+}
+
+internal void app_select_all(App *app)
+{
+	Diagram *dia = app->diagram;
+	u32      n   = 0;
+	for(u32 i = 0; i < dia->node_count; ++i) {
+		DiagramNode *node = &dia->nodes[i];
+		node->selected = node->alive && !diagram_node_hidden(dia, (s32)i);
+		if(node->selected) { ++n; if(app->active_node < 0) app->active_node = (s32)i; }
+	}
+	for(u32 i = 0; i < dia->edge_count; ++i) dia->edges[i].selected = false;
+	app->active_edge = -1;
+	app_message(app, "selected %u node(s)", n);
+}
+
+// NOTE: through the clipboard text, so edges between the copied nodes come along. one grid step
+// down and right, the copies end up selected
+internal void app_duplicate_selection(App *app)
+{
+	Diagram     *dia     = app->diagram;
+	ScratchArena scratch = ScratchGet();
+	u32          count   = 0;
+	String8      text    = diagram_selection_to_dsl(scratch.arena, dia, app->active_node, &count);
+	f32          step    = (f32)Max(ui_theme.grid_size, 8u);
+	if(!count) app_message(app, "nothing selected to duplicate");
+	else if(app_insert_dsl(app, text, false, step, step)) app_message(app, "duplicated %u node(s)", count);
+	scratch_end(&scratch);
+}
+
+// NOTE: a burst of nudges (arrow key held or tapped) is one undo step. false when nothing is selected
+internal b32 app_nudge_selection(App *app, f32 dx, f32 dy)
+{
+	Diagram *dia = app->diagram;
+	if(app->active_node >= 0 && app->active_node < (s32)dia->node_count && dia->nodes[app->active_node].alive && diagram_selected_node_count(dia) == 0) {
+		dia->nodes[app->active_node].selected = true;
+	}
+	if(diagram_selected_node_count(dia) == 0) return false;
+	u64 now = time_now_ns();
+	if(now - app->nudge_ns > 1000000000ull) diagram_push_undo(dia);
+	app->nudge_ns = now;
+	canvas_move_selection(app, dx, dy);
+	diagram_fit_containers(dia);
+	diagram_fit_lifelines(dia);
+	++dia->version;
+	return true;
 }
 
 internal void delete_selected(App *app)
@@ -3527,7 +3882,11 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 				case XKB_KEY_j: case XKB_KEY_Down:  layout_focus_direction(&app->layout, 0, 1); break;
 				case XKB_KEY_Tab:                   layout_cycle_views(&app->layout, 1); break;
 				case XKB_KEY_ISO_Left_Tab:          layout_cycle_views(&app->layout, -1); break;
-				case XKB_KEY_z: if(diagram_undo(dia)) app_message(app, "undo"); break;
+				case XKB_KEY_z: app_undo(app); break;
+				case XKB_KEY_s: app_save(app, NULL); break;
+				case XKB_KEY_a:
+					if(view && (view->kind == VIEW_CANVAS || view->kind == VIEW_OUTLINE)) app_select_all(app);
+					break;
 				case XKB_KEY_c: case XKB_KEY_x: {
 					if(view && view->kind != VIEW_CANVAS && view->kind != VIEW_OUTLINE) break;
 					u32 copied = app_copy_selection(app, true);
@@ -3539,8 +3898,11 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 					b32 mouse = view && view->kind == VIEW_CANVAS;
 					app_paste(app, true, mouse ? app->canvas_last_wx : (cv ? cv->cam_x : 0.0f), mouse ? app->canvas_last_wy : (cv ? cv->cam_y : 0.0f));
 				} break;
-				case XKB_KEY_r: if(diagram_redo(dia)) app_message(app, "redo"); break;
-				case XKB_KEY_d: if(view && view->kind != VIEW_CANVAS) view->cursor = Clamp(cursor + (s32)n * page / 2, 0, Max((s32)count - 1, 0)); break;
+				case XKB_KEY_r: app_redo(app); break;
+				case XKB_KEY_d:
+					if(view && view->kind == VIEW_CANVAS) { app_duplicate_selection(app); break; }
+					if(view) view->cursor = Clamp(cursor + (s32)n * page / 2, 0, Max((s32)count - 1, 0));
+					break;
 				case XKB_KEY_u: if(view && view->kind != VIEW_CANVAS) view->cursor = Clamp(cursor - (s32)n * page / 2, 0, Max((s32)count - 1, 0)); break;
 			}
 			app->count = 0;
@@ -3591,25 +3953,31 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 			app->overlay = UI_OVERLAY_SEARCH; app->overlay_opened = true; app->input_size = 0; app->result_count = 0; app->result_cursor = 0;
 			continue;
 		}
-		if(sym == XKB_KEY_u) { if(diagram_undo(dia)) app_message(app, "undo"); app->count = 0; continue; }
+		if(sym == XKB_KEY_u) { app_undo(app); app->count = 0; continue; }
 		if(sym == XKB_KEY_F) { dia->focus_mode = !dia->focus_mode; app_message(app, "focus mode: %s", dia->focus_mode ? "on" : "off"); app->count = 0; continue; }
 		if(sym == XKB_KEY_Escape) { diagram_clear_selection(dia); app->active_node = app->active_edge = -1; app->message[0] = 0; app->count = 0; continue; }
 		if(sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) { delete_selected(app); app->count = 0; continue; }
-		if(sym == XKB_KEY_q) { app->quit = true; return; }
+		if(sym == XKB_KEY_q) { app_quit(app, false); if(app->quit) { scratch_end(&scratch); return; } app->count = 0; continue; }
 
 		//- Canvas-focused keyboard actions
 		if(view && view->kind == VIEW_CANVAS) {
 			f32 pan = 80.0f / Max(view->cam_zoom, 0.1f) * (f32)n;
 			f32 nud = (f32)Max(ui_theme.grid_size, 8u) * (f32)n;
 			switch(sym) {
-				case XKB_KEY_h: case XKB_KEY_Left:  view->cam_target_x -= pan; break;
-				case XKB_KEY_l: case XKB_KEY_Right: view->cam_target_x += pan; break;
-				case XKB_KEY_k: case XKB_KEY_Up:    view->cam_target_y -= pan; break;
-				case XKB_KEY_j: case XKB_KEY_Down:  view->cam_target_y += pan; break;
-				case XKB_KEY_H: if(app->active_node >= 0) { diagram_push_undo(dia); diagram_move_node(dia, app->active_node, -nud, 0); diagram_fit_containers(dia); } break;
+				// NOTE: arrows move the selection (alt: one unit at a time) and pan without one, hjkl always pan
+				case XKB_KEY_Left: case XKB_KEY_Right: case XKB_KEY_Up: case XKB_KEY_Down: {
+					f32 step = (event->mods & PLATFORM_MOD_ALT) ? (f32)n : nud;
+					f32 dx = (sym == XKB_KEY_Left) ? -1.0f : (sym == XKB_KEY_Right) ? 1.0f : 0.0f;
+					f32 dy = (sym == XKB_KEY_Up)   ? -1.0f : (sym == XKB_KEY_Down)  ? 1.0f : 0.0f;
+					if(!app_nudge_selection(app, dx * step, dy * step)) { view->cam_target_x += dx * pan; view->cam_target_y += dy * pan; }
+				} break;
+				case XKB_KEY_h: view->cam_target_x -= pan; break;
+				case XKB_KEY_l: view->cam_target_x += pan; break;
+				case XKB_KEY_k: view->cam_target_y -= pan; break;
+				case XKB_KEY_j: view->cam_target_y += pan; break;
+				case XKB_KEY_H: app_nudge_selection(app, -nud, 0); break;
 				case XKB_KEY_L: {
-					if(shift && app->active_node >= 0 && diagram_selected_node_count(dia) > 0 && app->count) {
-						diagram_push_undo(dia); diagram_move_node(dia, app->active_node, nud, 0); diagram_fit_containers(dia);
+					if(shift && app->count && app_nudge_selection(app, nud, 0)) {
 					} else {
 						diagram_push_undo(dia);
 						diagram_layout_layered(dia, false);
@@ -3617,8 +3985,8 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 						app_message(app, "layered layout (%.2f ms)", dia->layout_ms);
 					}
 				} break;
-				case XKB_KEY_K: if(app->active_node >= 0) { diagram_push_undo(dia); diagram_move_node(dia, app->active_node, 0, -nud); diagram_fit_containers(dia); } break;
-				case XKB_KEY_J: if(app->active_node >= 0) { diagram_push_undo(dia); diagram_move_node(dia, app->active_node, 0,  nud); diagram_fit_containers(dia); } break;
+				case XKB_KEY_K: app_nudge_selection(app, 0, -nud); break;
+				case XKB_KEY_J: app_nudge_selection(app, 0,  nud); break;
 				case XKB_KEY_plus: case XKB_KEY_equal: case XKB_KEY_KP_Add:      view->cam_target_zoom = Clamp(view->cam_target_zoom * 1.2f, 0.08f, 4.0f); break;
 				case XKB_KEY_minus: case XKB_KEY_KP_Subtract:                    view->cam_target_zoom = Clamp(view->cam_target_zoom / 1.2f, 0.08f, 4.0f); break;
 				case XKB_KEY_0: view->cam_target_zoom = 1.0f; break;
@@ -3637,19 +4005,7 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 					app->canvas_connect_kind = (app->canvas_connect_kind + 1) % EDGE_KIND_COUNT;
 					app_message(app, "edge tool: %s (%s) — drag a port or right-drag a node", edge_kind_name(app->canvas_connect_kind), edge_kind_symbol(app->canvas_connect_kind));
 					break;
-				case XKB_KEY_a: {
-					diagram_push_undo(dia);
-					s32 ni = diagram_add_node(dia, NODE_STRUCT, "NewStruct", app->canvas_last_wx - 100.0f, app->canvas_last_wy - 36.0f);
-					if(ni >= 0) {
-						s32 s = diagram_add_section(dia, ni, "fields");
-						diagram_add_member(dia, s, '+', "field", "u32", "");
-						diagram_clear_selection(dia);
-						dia->nodes[ni].selected = true;
-						app->active_node        = ni;
-						app->active_edge        = -1;
-						start_edit(app, EDIT_NODE_NAME, ni, dia->nodes[ni].name);
-					}
-				} break;
+				case XKB_KEY_a: canvas_add_node_at(app, app->canvas_last_wx, app->canvas_last_wy); break;
 				case XKB_KEY_c:
 					if(app->active_node >= 0 && dia->nodes[app->active_node].alive) {
 						diagram_push_undo(dia);
@@ -3794,6 +4150,7 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 	app->canvas_cursor = PLATFORM_CURSOR_DEFAULT;
 	app->canvas_hover_node = -1;
 	app->canvas_hover_edge = -1;
+	app->canvas_near_node  = -1;
 	ui_settings        = &app->settings;
 	ui_theme           = app->settings;
 
@@ -3818,6 +4175,7 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 
 	app_handle_drops(app, &input);
 	app_watch_file(app);
+	app_update_title(app);
 
 	u64 t_keys = time_now_ns();
 	ui_keyboard(app, &input);

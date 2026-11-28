@@ -154,6 +154,55 @@ internal u32 app_copy_selection(App *app, b32 system)
 	return count;
 }
 
+// NOTE: appends design-it text as one undo step and selects what came in. at_mouse centres it on
+// (wx, wy) (p), otherwise it moves by (wx, wy) (P: 0, 0 = where it was, duplicate: a grid step).
+// returns the node count, 0 when nothing came in
+internal u32 app_insert_dsl(App *app, String8 text, b32 at_mouse, f32 wx, f32 wy)
+{
+	Diagram     *dia     = app->diagram;
+	ScratchArena scratch = ScratchGet();
+	b8 *was_node = PushArrayZero(scratch.arena, b8, DIAGRAM_MAX_NODES);
+	b8 *was_edge = PushArrayZero(scratch.arena, b8, DIAGRAM_MAX_EDGES);
+	for(u32 i = 0; i < dia->node_count; ++i) was_node[i] = (b8)dia->nodes[i].alive;
+	for(u32 i = 0; i < dia->edge_count; ++i) was_edge[i] = (b8)dia->edges[i].alive;
+	diagram_push_undo(dia);
+	if(!diagram_append_dsl(dia, text)) { scratch_end(&scratch); return 0; }
+
+	f32 x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+	u32 count = 0;
+	for(u32 i = 0; i < dia->node_count; ++i) {
+		DiagramNode *n = &dia->nodes[i];
+		if(!n->alive || was_node[i]) continue;
+		x0 = Min(x0, n->x); y0 = Min(y0, n->y); x1 = Max(x1, n->x + n->w); y1 = Max(y1, n->y + n->h);
+		++count;
+	}
+	f32 dx = at_mouse ? roundf(wx - (x0 + x1) * 0.5f) : wx;
+	f32 dy = at_mouse ? roundf(wy - (y0 + y1) * 0.5f) : wy;
+	diagram_clear_selection(dia);
+	app->active_node = -1;
+	app->active_edge = -1;
+	for(u32 i = 0; i < dia->node_count; ++i) {
+		DiagramNode *n = &dia->nodes[i];
+		if(!n->alive || was_node[i]) continue;
+		n->x += dx;
+		n->y += dy;
+		n->selected = true;
+		if(app->active_node < 0 && n->parent < 0) app->active_node = (s32)i;
+	}
+	for(u32 i = 0; i < dia->edge_count; ++i) {
+		DiagramEdge *e = &dia->edges[i];
+		if(!e->alive || was_edge[i]) continue;
+		e->msg_y += dy;
+		for(u32 w = 0; w < e->waypoint_count; ++w) { e->waypoints[w].x += dx; e->waypoints[w].y += dy; }
+	}
+	diagram_fit_containers(dia);
+	diagram_fit_lifelines(dia);
+	++dia->version;
+	dia->dirty = true;
+	scratch_end(&scratch);
+	return count;
+}
+
 // NOTE: paste: the system clipboard when something else put text there since our last copy,
 // otherwise the yank register. design-it text goes straight in, mermaid / plantuml is imported
 // into a scratch diagram first (that lays it out) and comes in through its DSL
@@ -184,45 +233,9 @@ internal void app_paste(App *app, b32 at_mouse, f32 wx, f32 wy)
 		return;
 	}
 
-	b8 *was_node = PushArrayZero(scratch.arena, b8, DIAGRAM_MAX_NODES);
-	b8 *was_edge = PushArrayZero(scratch.arena, b8, DIAGRAM_MAX_EDGES);
-	for(u32 i = 0; i < dia->node_count; ++i) was_node[i] = (b8)dia->nodes[i].alive;
-	for(u32 i = 0; i < dia->edge_count; ++i) was_edge[i] = (b8)dia->edges[i].alive;
-	diagram_push_undo(dia);
-	if(!diagram_append_dsl(dia, text)) { app_message(app, "nothing pasted"); scratch_end(&scratch); return; }
-
-	// NOTE: centre the pasted nodes on the mouse (p), or leave them where they were (P)
-	f32 x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-	u32 count = 0;
-	for(u32 i = 0; i < dia->node_count; ++i) {
-		DiagramNode *n = &dia->nodes[i];
-		if(!n->alive || was_node[i]) continue;
-		x0 = Min(x0, n->x); y0 = Min(y0, n->y); x1 = Max(x1, n->x + n->w); y1 = Max(y1, n->y + n->h);
-		++count;
-	}
-	f32 dx = at_mouse ? roundf(wx - (x0 + x1) * 0.5f) : 0.0f;
-	f32 dy = at_mouse ? roundf(wy - (y0 + y1) * 0.5f) : 0.0f;
-	diagram_clear_selection(dia);
-	app->active_node = -1;
-	app->active_edge = -1;
-	for(u32 i = 0; i < dia->node_count; ++i) {
-		DiagramNode *n = &dia->nodes[i];
-		if(!n->alive || was_node[i]) continue;
-		n->x += dx;
-		n->y += dy;
-		n->selected = true;
-		if(app->active_node < 0 && n->parent < 0) app->active_node = (s32)i;
-	}
-	for(u32 i = 0; i < dia->edge_count; ++i) {
-		DiagramEdge *e = &dia->edges[i];
-		if(!e->alive || was_edge[i]) continue;
-		e->msg_y += dy;
-		for(u32 w = 0; w < e->waypoint_count; ++w) { e->waypoints[w].x += dx; e->waypoints[w].y += dy; }
-	}
-	diagram_fit_containers(dia);
-	diagram_fit_lifelines(dia);
-	++dia->version;
-	app_message(app, "pasted %u node(s)%s", count, format == TEXT_FORMAT_MERMAID ? " from mermaid" : (format == TEXT_FORMAT_PLANTUML ? " from plantuml" : ""));
+	u32 count = app_insert_dsl(app, text, at_mouse, wx, wy);
+	if(!count) app_message(app, "nothing pasted");
+	else app_message(app, "pasted %u node(s)%s", count, format == TEXT_FORMAT_MERMAID ? " from mermaid" : (format == TEXT_FORMAT_PLANTUML ? " from plantuml" : ""));
 	scratch_end(&scratch);
 }
 

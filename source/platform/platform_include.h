@@ -34,6 +34,7 @@
 #undef namespace
 #include "cursor-shape-v1-client.h"
 #include "xdg-decoration-unstable-v1-client.h"
+#include "pointer-gestures-unstable-v1-client.h"
 
 #include "platform.h"
 #include "platform_linux_wayland.h"

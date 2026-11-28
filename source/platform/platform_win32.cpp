@@ -203,6 +203,13 @@ internal HCURSOR win32_cursor_handle(PlatformCursor cursor)
 	return LoadCursorW(NULL, MAKEINTRESOURCEW(id));
 }
 
+internal void win32_window_set_title(PlatformWindow *window, const char *title)
+{
+	WCHAR wide[512];
+	win32_utf8_to_wide(title, -1, wide, ArrayCount(wide));
+	SetWindowTextW(window->win32.hwnd, wide);
+}
+
 internal void win32_window_set_cursor(PlatformWindow *window, PlatformCursor cursor)
 {
 	Win32WindowState *state = &window->win32;

@@ -155,6 +155,12 @@ internal void linux_window_set_cursor(PlatformWindow *window, PlatformCursor cur
 	else x11_window_set_cursor(window, cursor);
 }
 
+internal void linux_window_set_title(PlatformWindow *window, const char *title)
+{
+	if(LinuxIsWayland(window)) wayland_window_set_title(window, title);
+	else x11_window_set_title(window, title);
+}
+
 internal u64 linux_window_last_frame_done(PlatformWindow *window)
 {
 	return LinuxIsWayland(window) ? window->wayland.last_frame_done_ns : window->x11.last_frame_done_ns;

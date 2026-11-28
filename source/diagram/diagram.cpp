@@ -870,9 +870,73 @@ internal void diagram_push_undo(Diagram *d)
 	d->redo_count = 0;
 }
 
+// NOTE: what an edit did, worked out by comparing the state before (o*) with the state after (n*),
+// so undo / redo can say "moved 3 nodes" without every edit naming itself
+internal void diagram_describe_change(DiagramNode *on, u32 onc, DiagramEdge *oe, u32 oec, u32 o_members, u32 o_text,
+                                      DiagramNode *nn, u32 nnc, DiagramEdge *ne, u32 nec, u32 n_members, u32 n_text,
+                                      char *out, u64 cap)
+{
+	u32 added = 0, deleted = 0, moved = 0, resized = 0, renamed = 0, changed = 0;
+	u32 e_added = 0, e_deleted = 0, e_changed = 0;
+	const char *one = NULL; // the node's name when exactly one node is involved
+	for(u32 i = 0; i < Max(onc, nnc); ++i) {
+		b32 was = i < onc && on[i].alive, is = i < nnc && nn[i].alive;
+		if(!was && !is) continue;
+		if(!was) { ++added; one = nn[i].name; continue; }
+		if(!is)  { ++deleted; one = on[i].name; continue; }
+		DiagramNode a = on[i], b = nn[i];
+		if(strcmp(a.name, b.name) != 0) { ++renamed; one = b.name; continue; }
+		b32 pos  = a.x != b.x || a.y != b.y;
+		b32 size = a.w != b.w || a.h != b.h;
+		a.selected = b.selected = false;
+		a.header_h = b.header_h = 0.0f;
+		a.x = b.x = a.y = b.y = a.w = b.w = a.h = b.h = a.min_w = b.min_w = a.min_h = b.min_h = 0.0f;
+		if(memcmp(&a, &b, sizeof(a)) != 0) { ++changed; one = nn[i].name; }
+		else if(size && !pos) { ++resized; one = nn[i].name; }
+		else if(pos) { ++moved; one = nn[i].name; }
+	}
+	for(u32 i = 0; i < Max(oec, nec); ++i) {
+		b32 was = i < oec && oe[i].alive, is = i < nec && ne[i].alive;
+		if(!was && !is) continue;
+		if(!was) { ++e_added; continue; }
+		if(!is)  { ++e_deleted; continue; }
+		DiagramEdge a = oe[i], b = ne[i];
+		a.selected = b.selected = false;
+		if(memcmp(&a, &b, sizeof(a)) != 0) ++e_changed;
+	}
+
+	u32 nodes = added + deleted + moved + resized + renamed + changed;
+	out[0] = 0;
+	u64 at = 0;
+#define DescribePart(count, verb, noun) \
+	if((count) && at < cap) at += (u64)snprintf(out + at, cap - at, "%s%s %u %s%s", at ? ", " : "", verb, (u32)(count), noun, (count) == 1 ? "" : "s")
+	if(nodes == 1 && one && !e_added && !e_deleted) {
+		const char *verb = added ? "added" : deleted ? "deleted" : renamed ? "renamed to" : changed ? "changed" : resized ? "resized" : "moved";
+		at += (u64)snprintf(out, cap, "%s %s", verb, one);
+	} else {
+		DescribePart(added, "added", "node");
+		DescribePart(deleted, "deleted", "node");
+		DescribePart(renamed, "renamed", "node");
+		DescribePart(moved, "moved", "node");
+		DescribePart(resized, "resized", "node");
+		DescribePart(changed, "changed", "node");
+	}
+	DescribePart(e_added, "added", "edge");
+	DescribePart(e_deleted, "deleted", "edge");
+	if(!nodes) DescribePart(e_changed, "changed", "edge"); // edges follow moved nodes, not worth saying then
+#undef DescribePart
+	if(!out[0]) snprintf(out, cap, "%s", (o_members != n_members) ? "edited members" : (o_text != n_text) ? "edited docs" : "edit");
+}
+
 internal b32 diagram_undo(Diagram *d)
 {
 	if(d->undo_count == 0) return false;
+	{
+		DiagramSnapshot *s = &d->undo_ring[(d->undo_head + DIAGRAM_UNDO_LEVELS - 1) % DIAGRAM_UNDO_LEVELS];
+		diagram_describe_change(s->nodes, s->node_count, s->edges, s->edge_count, s->member_count, s->text_size,
+		                        d->nodes, d->node_count, d->edges, d->edge_count, d->member_count, d->text_size,
+		                        d->undo_what, sizeof(d->undo_what));
+	}
 	// save current state at head for redo
 	diagram_capture_snapshot(d, d->undo_head);
 	d->undo_head = (d->undo_head + DIAGRAM_UNDO_LEVELS - 1) % DIAGRAM_UNDO_LEVELS;
@@ -885,6 +949,12 @@ internal b32 diagram_undo(Diagram *d)
 internal b32 diagram_redo(Diagram *d)
 {
 	if(d->redo_count == 0) return false;
+	{
+		DiagramSnapshot *s = &d->undo_ring[(d->undo_head + 1) % DIAGRAM_UNDO_LEVELS];
+		diagram_describe_change(d->nodes, d->node_count, d->edges, d->edge_count, d->member_count, d->text_size,
+		                        s->nodes, s->node_count, s->edges, s->edge_count, s->member_count, s->text_size,
+		                        d->undo_what, sizeof(d->undo_what));
+	}
 	d->undo_head = (d->undo_head + 1) % DIAGRAM_UNDO_LEVELS;
 	++d->undo_count;
 	--d->redo_count;

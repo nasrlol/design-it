@@ -49,6 +49,7 @@ void macos_window_close(PlatformWindow *window);
 void macos_window_begin_move(PlatformWindow *window);
 void macos_window_toggle_maximized(PlatformWindow *window);
 void macos_window_set_cursor(PlatformWindow *window, u32 cursor);
+void macos_window_set_title(PlatformWindow *window, const char *title);
 void macos_show_error(const char *title, const char *message);
 void macos_clipboard_set(const char *data, u64 size);
 u64  macos_clipboard_get(char *out, u64 cap); // bytes written (cap - 1 at most, zero terminated)
@@ -110,6 +111,7 @@ internal String8 macos_clipboard_get_arena(Arena *arena)
 #define PlatformWindowFrameReady(window)                                 ((void)(window), true)
 #define PlatformWindowIsLayer(window)                                    ((window)->mac.is_layer)
 #define PlatformWindowSetCursor(window, cursor)                          macos_window_set_cursor(window, (u32)(cursor))
+#define PlatformWindowSetTitle(window, title)                            macos_window_set_title(window, title)
 #define PlatformWindowSuspended(window)                                  ((window)->mac.suspended)
 #define PlatformWindowUiScale(window)                                    ((void)(window), 1.0f)
 #define PlatformWindowSurfaceSource(window)                              (VulkanSurfaceSource{VK_SURFACE_SOURCE_METAL, (window)->mac.metal_layer, NULL})

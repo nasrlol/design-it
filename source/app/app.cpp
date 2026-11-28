@@ -602,6 +602,7 @@ internal int app_run(App *app)
 	app->canvas_drag_node   = -1;
 	app->canvas_hover_node  = -1;
 	app->canvas_hover_edge  = -1;
+	app->canvas_near_node   = -1;
 	app->canvas_hover_marker = -1;
 	app->canvas_drag_edge   = -1;
 
@@ -613,6 +614,11 @@ internal int app_run(App *app)
 		settings_set(&app->settings, app->args.sets[i]);
 	}
 	app_apply_settings(app);
+
+	if(app_has_recovery(app)) {
+		app->recovery_offered = true;
+		app_message(app, "unsaved edits from the last session were kept: :recover brings them back (dropped after a clean exit)");
+	}
 
 	if(app->args.open_view[0]) {
 		ViewType vt;
@@ -799,6 +805,10 @@ internal int app_run(App *app)
 		}
 	}
 
+	// NOTE: closing the window (or :q!) with unsaved edits keeps a copy for :recover, an exit
+	// without any drops a copy this run already offered
+	if(app->diagram->dirty && !png_cli && !app->args.screenshot[0]) app_write_recovery(app);
+	else if(app->recovery_offered) app_drop_recovery(app);
 	app_save_state(app);
 #if defined(DESIGN_HOT_RELOAD) && DESIGN_HOT_RELOAD
 	ui_code_shutdown(&ui_code);
@@ -859,7 +869,13 @@ ENTRYPOINT(argc, argv)
 			diagram_load_template(diagram, "arch");
 		}
 	} else {
-		diagram_load_template(diagram, "arch");
+		// NOTE: no arguments: the file open last time, else the showcase
+		b32  headless = args.export_any[0] || args.export_svg[0] || args.screenshot[0];
+		char last_path[1100], last[1024] = {};
+		snprintf(last_path, sizeof(last_path), Str8Fmt "/last_file", Str8Arg(data_dir));
+		String8 prev = headless ? str8_zero() : FileLoad(arena, str8(last_path));
+		if(prev.size && prev.size < sizeof(last)) MemCpy(last, prev.data, prev.size);
+		if(!last[0] || !diagram_load_file(diagram, last)) diagram_load_template(diagram, "arch");
 	}
 
 	// Headless exports (no window needed), png renders through the window below

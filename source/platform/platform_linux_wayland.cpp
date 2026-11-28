@@ -214,6 +214,42 @@ global_variable const struct wl_pointer_listener wayland_pointer_listener = {
 	wayland_pointer_axis_discrete,
 };
 
+//- touchpad pinch (pointer-gestures): zooms the canvas
+
+internal void wayland_pinch_begin(void *data, struct zwp_pointer_gesture_pinch_v1 *pinch, u32 serial, u32 time, struct wl_surface *surface, u32 fingers)
+{
+	((WaylandState *)data)->pinch_scale = 1.0f;
+}
+
+internal void wayland_pinch_update(void *data, struct zwp_pointer_gesture_pinch_v1 *pinch, u32 time, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t scale, wl_fixed_t rotation)
+{
+	WaylandState *state = (WaylandState *)data;
+	f32           now   = (f32)wl_fixed_to_double(scale);
+	if(now > 0.0f && state->pinch_scale > 0.0f) state->input.pinch += logf(now / state->pinch_scale);
+	state->pinch_scale   = now;
+	state->input.changed = true;
+}
+
+internal void wayland_pinch_end(void *data, struct zwp_pointer_gesture_pinch_v1 *pinch, u32 serial, u32 time, s32 cancelled)
+{
+	((WaylandState *)data)->pinch_scale = 1.0f;
+}
+
+global_variable const struct zwp_pointer_gesture_pinch_v1_listener wayland_pinch_listener = {
+	wayland_pinch_begin,
+	wayland_pinch_update,
+	wayland_pinch_end,
+};
+
+// NOTE: needs both the pointer and the gestures global, whichever arrives last sets it up
+internal void wayland_setup_pinch(WaylandState *state)
+{
+	if(state->pinch || !state->pointer || !state->pointer_gestures) return;
+	state->pinch       = zwp_pointer_gestures_v1_get_pinch_gesture(state->pointer_gestures, state->pointer);
+	state->pinch_scale = 1.0f;
+	zwp_pointer_gesture_pinch_v1_add_listener(state->pinch, &wayland_pinch_listener, state);
+}
+
 //- wl_seat
 
 internal void wayland_seat_capabilities(void *data, struct wl_seat *seat, u32 capabilities)
@@ -231,6 +267,7 @@ internal void wayland_seat_capabilities(void *data, struct wl_seat *seat, u32 ca
 		if(state->cursor_shape_manager) {
 			state->cursor_shape_device = wp_cursor_shape_manager_v1_get_pointer(state->cursor_shape_manager, state->pointer);
 		}
+		wayland_setup_pinch(state);
 	}
 }
 
@@ -565,6 +602,9 @@ internal void wayland_registry_global(void *data, struct wl_registry *registry, 
 		state->data_device_manager = (struct wl_data_device_manager *)wl_registry_bind(registry, name, &wl_data_device_manager_interface, Min(version, 3u));
 	} else if(CstringIsMatch(interface, wp_cursor_shape_manager_v1_interface.name)) {
 		state->cursor_shape_manager = (struct wp_cursor_shape_manager_v1 *)wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 1);
+	} else if(CstringIsMatch(interface, zwp_pointer_gestures_v1_interface.name)) {
+		state->pointer_gestures = (struct zwp_pointer_gestures_v1 *)wl_registry_bind(registry, name, &zwp_pointer_gestures_v1_interface, 1);
+		wayland_setup_pinch(state);
 	}
 }
 
@@ -748,6 +788,7 @@ internal b32 wayland_window_pump(PlatformWindow *window, PlatformInput *input, s
 	state->input.text_size = 0;
 	state->input.scroll_x  = 0;
 	state->input.scroll_y  = 0;
+	state->input.pinch     = 0;
 	state->input.drop_count = 0;
 	state->input.changed   = false;
 
@@ -804,6 +845,12 @@ internal void wayland_window_toggle_maximized(PlatformWindow *window)
 }
 
 //- cursor
+
+// NOTE: layer shell surfaces have no title
+internal void wayland_window_set_title(PlatformWindow *window, const char *title)
+{
+	if(window->wayland.xdg_toplevel) xdg_toplevel_set_title(window->wayland.xdg_toplevel, title);
+}
 
 internal void wayland_window_set_cursor(PlatformWindow *window, PlatformCursor cursor)
 {

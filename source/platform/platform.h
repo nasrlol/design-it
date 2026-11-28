@@ -61,6 +61,7 @@ struct PlatformInput {
 	b32 mouse_in_window;
 	f32 scroll_x; // horizontal wheel / touchpad scroll
 	f32 scroll_y; // wheel notches this frame, positive = down
+	f32 pinch;    // touchpad pinch this frame: log of the scale change, positive = fingers apart (0 = none)
 
 	PlatformKeyEvent keys[PLATFORM_MAX_KEY_EVENTS];
 	u32 key_count;

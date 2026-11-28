@@ -336,6 +336,7 @@ internal void draw_canvas_edge(App *app, View *view, Rect rect, s32 edge_index, 
 
 	f32 thick = ((e->kind == EDGE_DATAFLOW) ? 2.2f : 1.35f) * Clamp(z, 0.55f, 1.4f);
 	if(sel) thick += 0.8f;
+	else if(hov) thick += 0.5f;
 
 	b32 dashed = (e->kind == EDGE_DEPENDENCY || e->kind == EDGE_IMPLEMENTS || e->kind == EDGE_ASYNC || e->kind == EDGE_REPLY);
 	f32 period = dashed ? 10.0f * Clamp(z, 0.6f, 1.5f) : 0.0f;
@@ -625,7 +626,7 @@ internal void draw_canvas_node(App *app, View *view, Rect rect, s32 node_index, 
 
 	// Port handles (drag to connect!) and bottom-right resize handle
 	b32 show_ports = !app->exporting && ((ui_theme.port_visibility == PORT_VIS_ALWAYS) ||
-	                 (ui_theme.port_visibility == PORT_VIS_HOVER && (hov || sel || app->canvas_drag == CANVAS_DRAG_CONNECT)));
+	                 (ui_theme.port_visibility == PORT_VIS_HOVER && (hov || sel || app->canvas_near_node == node_index || app->canvas_drag == CANVAS_DRAG_CONNECT)));
 	if(show_ports && z >= 0.40f && alpha_scale > 0.5f) {
 		f32 pr = 3.5f;
 		Vec2f ports[4] = {
@@ -745,7 +746,20 @@ typedef struct BendHit BendHit;
 struct BendHit {
 	s32 bend;    // an existing waypoint
 	s32 insert;  // segment middle: insert a waypoint at this index
+	s32 end;     // 1 = the src end, 2 = the dst end (drag it onto another node to reconnect)
 };
+
+internal b32 bend_hit_any(BendHit hit) { return hit.bend >= 0 || hit.insert >= 0 || hit.end > 0; }
+
+// NOTE: the selected edge's two ends, screen space. false without a route
+internal b32 edge_end_points(App *app, View *view, Rect rect, Vec2f *src, Vec2f *dst)
+{
+	EdgePath ep;
+	if(!diagram_edge_route(app->diagram, app->active_edge, &ep) || ep.point_count < 2) return false;
+	*src = canvas_w2s(view, rect, ep.points[0].x, ep.points[0].y);
+	*dst = canvas_w2s(view, rect, ep.points[ep.point_count - 1].x, ep.points[ep.point_count - 1].y);
+	return true;
+}
 
 internal b32 bend_editable(App *app)
 {
@@ -783,8 +797,13 @@ internal u32 bend_handles(App *app, View *view, Rect rect, Vec2f *bends, Vec2f *
 
 internal BendHit bend_hit_test(App *app, View *view, Rect rect, f32 mx, f32 my)
 {
-	BendHit hit = {-1, -1};
+	BendHit hit = {-1, -1, 0};
 	if(!bend_editable(app)) return hit;
+	Vec2f src, dst;
+	if(edge_end_points(app, view, rect, &src, &dst)) {
+		if(fabsf(mx - dst.x) < 7.0f && fabsf(my - dst.y) < 7.0f) { hit.end = 2; return hit; }
+		if(fabsf(mx - src.x) < 7.0f && fabsf(my - src.y) < 7.0f) { hit.end = 1; return hit; }
+	}
 	Vec2f bends[DIAGRAM_MAX_WAYPOINTS], mids[EDGE_PATH_MAX_POINTS];
 	s32   insert[EDGE_PATH_MAX_POINTS];
 	u32   mid_count = 0;
@@ -804,6 +823,15 @@ internal void draw_bend_handles(App *app, PlatformInput *input, View *view, Rect
 	u32   mid_count = 0;
 	u32   count = bend_handles(app, view, rect, bends, mids, insert, &mid_count);
 	b32   full  = app->diagram->edges[app->active_edge].waypoint_count >= DIAGRAM_MAX_WAYPOINTS;
+	// the two ends: drag one onto another node to reconnect
+	Vec2f ends[2];
+	if(app->canvas_drag != CANVAS_DRAG_ENDPOINT && edge_end_points(app, view, rect, &ends[0], &ends[1])) {
+		for(u32 i = 0; i < 2; ++i) {
+			b32 hot = fabsf(input->mouse_x - ends[i].x) < 7.0f && fabsf(input->mouse_y - ends[i].y) < 7.0f;
+			draw_circle(d, ends[i].x, ends[i].y, hot ? 5.5f : 4.5f, hot ? COLOR_ACCENT : COLOR_BG);
+			draw_ring(d, ends[i].x, ends[i].y, hot ? 5.5f : 4.5f, 1.4f, COLOR_ACCENT);
+		}
+	}
 	for(u32 i = 0; i < mid_count && !full; ++i) {
 		b32 hot = fabsf(input->mouse_x - mids[i].x) < 6.0f && fabsf(input->mouse_y - mids[i].y) < 6.0f;
 		draw_circle(d, mids[i].x, mids[i].y, hot ? 4.5f : 3.5f, COLOR_BG);
@@ -814,6 +842,54 @@ internal void draw_bend_handles(App *app, PlatformInput *input, View *view, Rect
 		draw_rect(d, Rect{bends[i].x - 4.5f, bends[i].y - 4.5f, bends[i].x + 4.5f, bends[i].y + 4.5f}, hot ? COLOR_ACCENT : COLOR_BG, 0);
 		draw_border(d, Rect{bends[i].x - 4.5f, bends[i].y - 4.5f, bends[i].x + 4.5f, bends[i].y + 4.5f}, COLOR_ACCENT, 0, 1.4f);
 	}
+}
+
+// NOTE: moves the selected nodes (a selected module carries its children), plus the bends and
+// sequence messages whose both ends move along
+internal void canvas_move_selection(App *app, f32 dx, f32 dy)
+{
+	Diagram *dia = app->diagram;
+	for(u32 i = 0; i < dia->node_count; ++i) {
+		if(!dia->nodes[i].alive || !dia->nodes[i].selected) continue;
+		b32 carried = false;
+		for(s32 p = dia->nodes[i].parent; p >= 0 && !carried; p = dia->nodes[p].parent) carried = dia->nodes[p].selected;
+		if(carried) continue;
+		diagram_move_node(dia, (s32)i, dx, dy);
+	}
+	for(u32 i = 0; i < dia->edge_count; ++i) {
+		DiagramEdge *e = &dia->edges[i];
+		if(!e->alive || (!e->waypoint_count && !diagram_edge_is_message(dia, (s32)i))) continue;
+		b32 moved_src = false, moved_dst = false;
+		for(s32 p = e->src; p >= 0 && !moved_src; p = dia->nodes[p].parent) moved_src = dia->nodes[p].selected;
+		for(s32 p = e->dst; p >= 0 && !moved_dst; p = dia->nodes[p].parent) moved_dst = dia->nodes[p].selected;
+		if(!moved_src || !moved_dst) continue;
+		for(u32 w = 0; w < e->waypoint_count; ++w) { e->waypoints[w].x += dx; e->waypoints[w].y += dy; }
+		if(diagram_edge_is_message(dia, (s32)i)) e->msg_y += dy;
+	}
+	dia->dirty = true;
+}
+
+// NOTE: a new node centred near (wx, wy), selected, with its name up for typing
+internal s32 canvas_add_node_at(App *app, f32 wx, f32 wy)
+{
+	Diagram *dia = app->diagram;
+	diagram_push_undo(dia);
+	f32 x = wx - 100.0f, y = wy - 36.0f;
+	if(ui_theme.snap_to_grid && ui_theme.grid_size >= 8) {
+		f32 g = (f32)ui_theme.grid_size;
+		x = roundf(x / g) * g;
+		y = roundf(y / g) * g;
+	}
+	s32 ni = diagram_add_node(dia, NODE_STRUCT, "NewStruct", x, y);
+	if(ni < 0) { app_message(app, "the diagram is full"); return -1; }
+	s32 s = diagram_add_section(dia, ni, "fields");
+	diagram_add_member(dia, s, '+', "field", "u32", "");
+	diagram_clear_selection(dia);
+	dia->nodes[ni].selected = true;
+	app->active_node        = ni;
+	app->active_edge        = -1;
+	start_edit(app, EDIT_NODE_NAME, ni, dia->nodes[ni].name);
+	return ni;
 }
 
 internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view, Rect rect, b32 focused)
@@ -866,15 +942,23 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			app->canvas_press_y = input->mouse_y;
 		}
 		// Wheel zoom to cursor (or horizontal pan)
-		if(input->scroll_y != 0.0f || input->scroll_x != 0.0f) {
+		// NOTE: like most diagram tools: the wheel / two finger swipe scrolls (vertical moves
+		// vertically, sideways or shift+wheel horizontally), ctrl+wheel and a pinch zoom at the
+		// cursor. `wheel zooms` brings back zoom on the plain wheel (then ctrl+wheel scrolls)
+		if(input->scroll_y != 0.0f || input->scroll_x != 0.0f || input->pinch != 0.0f) {
 			app->layout.focused = panel;
-			if(input->mods & PLATFORM_MOD_SHIFT) {
-				view->cam_target_x += (input->scroll_y * 48.0f) / Max(view->cam_zoom, 0.1f);
-				view->cam_x = view->cam_target_x;
-			} else if(input->scroll_y != 0.0f) {
-				f32 factor   = expf(-input->scroll_y * 0.14f);
-				f32 new_zoom = Clamp(view->cam_target_zoom * factor, 0.08f, 4.0f);
-				// keep world point under cursor fixed!
+			b32 ctrl  = (input->mods & PLATFORM_MOD_CTRL) != 0;
+			b32 shift = (input->mods & PLATFORM_MOD_SHIFT) != 0;
+			f32 zoom_by = input->pinch; // log scale, + = in
+			f32 pan_x = 0.0f, pan_y = 0.0f;
+			if(ctrl != (b32)ui_theme.wheel_zooms) zoom_by -= input->scroll_y * 0.14f;
+			else if(shift) pan_x += input->scroll_y;
+			else pan_y += input->scroll_y;
+			pan_x += input->scroll_x;
+
+			if(zoom_by != 0.0f) {
+				f32 new_zoom = Clamp(view->cam_target_zoom * expf(zoom_by), 0.08f, 4.0f);
+				// keep the world point under the cursor fixed
 				Vec2f before = canvas_s2w(view, rect, input->mouse_x, input->mouse_y);
 				view->cam_target_zoom = new_zoom;
 				f32 cx = rect.x0 + rect_w(rect) * 0.5f;
@@ -885,9 +969,12 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				view->cam_y    = view->cam_target_y;
 				view->cam_zoom = view->cam_target_zoom;
 			}
-			if(input->scroll_x != 0.0f) {
-				view->cam_target_x += (input->scroll_x * 48.0f) / Max(view->cam_zoom, 0.1f);
+			if(pan_x != 0.0f || pan_y != 0.0f) {
+				// 48 screen pixels per wheel notch, touchpads send fractions of a notch
+				view->cam_target_x += (pan_x * 48.0f) / Max(view->cam_zoom, 0.1f);
+				view->cam_target_y += (pan_y * 48.0f) / Max(view->cam_zoom, 0.1f);
 				view->cam_x = view->cam_target_x;
+				view->cam_y = view->cam_target_y;
 			}
 		}
 
@@ -899,7 +986,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 
 		// the selected edge's bend handles sit on top of everything
 		BendHit bend_hit = bend_hit_test(app, view, rect, input->mouse_x, input->mouse_y);
-		if(bend_hit.bend >= 0 || bend_hit.insert >= 0) { hit_node = -1; app->canvas_hover_node = -1; }
+		if(bend_hit_any(bend_hit)) { hit_node = -1; app->canvas_hover_node = -1; }
 
 		// doc / link markers in the hovered node's header
 		s32 marker_node = -1;
@@ -916,13 +1003,26 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 		tooltip_x    = input->mouse_x;
 		tooltip_y    = input->mouse_y;
 
-		// Check if hovering a port dot or resize handle of hit_node / active_node
+		// the node just next to the mouse (within a port dot's reach of its border), so its dots
+		// show and take a press from outside it too
+		s32 near_node = -1;
+		if(hit_node < 0 && view->cam_zoom >= 0.40f) {
+			f32 reach = 7.0f / view->cam_zoom;
+			for(s32 i = (s32)dia->node_count - 1; i >= 0; --i) {
+				DiagramNode *n = &dia->nodes[i];
+				if(!n->alive || n->kind == NODE_MODULE || diagram_node_hidden(dia, i) || node_kind_is_lifeline(n->kind)) continue;
+				if(mworld.x > n->x - reach && mworld.x < n->x + n->w + reach && mworld.y > n->y - reach && mworld.y < n->y + n->h + reach) { near_node = i; break; }
+			}
+		}
+		app->canvas_near_node = near_node;
+
+		// Check if hovering a port dot or resize handle of hit_node / active_node / near_node
 		s32 port_node   = -1;
 		s32 resize_node = -1;
-		for(s32 cand_i = 0; cand_i < 2; ++cand_i) {
-			s32 cand = (cand_i == 0) ? hit_node : app->active_node;
+		for(s32 cand_i = 0; cand_i < 3; ++cand_i) {
+			s32 cand = (cand_i == 0) ? hit_node : (cand_i == 1) ? app->active_node : near_node;
 			if(cand < 0 || cand >= (s32)dia->node_count || !dia->nodes[cand].alive || diagram_node_hidden(dia, cand)) continue;
-			if(bend_hit.bend >= 0 || bend_hit.insert >= 0) break;
+			if(bend_hit_any(bend_hit)) break;
 			DiagramNode *cn = &dia->nodes[cand];
 			if(node_kind_is_lifeline(cn->kind)) continue; // sized by their messages, connected by dragging the line
 			Vec2f sp0 = canvas_w2s(view, rect, cn->x, cn->y);
@@ -931,7 +1031,12 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				resize_node = cand;
 				break;
 			}
-			if(cn->kind != NODE_MODULE && ui_theme.port_visibility != PORT_VIS_OFF) {
+			// NOTE: a port only takes the press on its visible dot, and only where the dot is drawn
+			// (not zoomed far out). a press further inside the node moves the node, so grabbing a
+			// node near the middle of a side never drags out an edge by accident
+			b32 deep_inside = input->mouse_x > sp0.x + 3.0f && input->mouse_x < sp1.x - 3.0f &&
+			                  input->mouse_y > sp0.y + 3.0f && input->mouse_y < sp1.y - 3.0f;
+			if(cn->kind != NODE_MODULE && ui_theme.port_visibility != PORT_VIS_OFF && view->cam_zoom >= 0.40f && !deep_inside) {
 				Vec2f ports[4] = {
 					{(sp0.x + sp1.x) * 0.5f, sp0.y},
 					{(sp0.x + sp1.x) * 0.5f, sp1.y},
@@ -939,7 +1044,8 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					{sp0.x, (sp0.y + sp1.y) * 0.5f},
 				};
 				for(u32 pi = 0; pi < 4; ++pi) {
-					if(fabsf(input->mouse_x - ports[pi].x) < 8.0f && fabsf(input->mouse_y - ports[pi].y) < 8.0f) {
+					f32 px = input->mouse_x - ports[pi].x, py = input->mouse_y - ports[pi].y;
+					if(px * px + py * py < 6.5f * 6.5f) {
 						port_node = cand;
 						break;
 					}
@@ -948,7 +1054,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			}
 		}
 
-		if(bend_hit.bend >= 0 || bend_hit.insert >= 0) app->canvas_cursor = PLATFORM_CURSOR_MOVE;
+		if(bend_hit_any(bend_hit)) app->canvas_cursor = PLATFORM_CURSOR_MOVE;
 		else if(marker_node >= 0) app->canvas_cursor = PLATFORM_CURSOR_POINTER;
 		else if(hit_node >= 0 && node_kind_is_lifeline(dia->nodes[hit_node].kind) && mworld.y > dia->nodes[hit_node].y + dia->nodes[hit_node].header_h) app->canvas_cursor = PLATFORM_CURSOR_CROSSHAIR;
 		else if(hit_edge >= 0 && diagram_edge_is_message(dia, hit_edge)) app->canvas_cursor = PLATFORM_CURSOR_RESIZE_Y;
@@ -979,7 +1085,13 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			b32 twice = (now - app->last_click_ns < (u64)ui_theme.double_click_ms * 1000000ull) &&
 			            fabsf(input->mouse_x - app->last_click_x) < 5.0f && fabsf(input->mouse_y - app->last_click_y) < 5.0f;
 
-			if(bend_hit.bend >= 0 || bend_hit.insert >= 0) {
+			if(bend_hit.end > 0) {
+				// NOTE: undo is pushed on a successful drop
+				app->canvas_drag      = CANVAS_DRAG_ENDPOINT;
+				app->canvas_drag_view = vi;
+				app->canvas_drag_edge = app->active_edge;
+				app->canvas_drag_bend = bend_hit.end;
+			} else if(bend_hit_any(bend_hit)) {
 				DiagramEdge *be = &dia->edges[app->active_edge];
 				diagram_push_undo(dia);
 				if(bend_hit.bend >= 0 && twice) {
@@ -1112,6 +1224,10 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					app->canvas_drag_edge    = hit_edge;
 					app->canvas_drag_last_wy = mworld.y;
 				}
+			} else if(twice && !(input->mods & PLATFORM_MOD_SHIFT)) {
+				// double click on empty canvas: a new node right there
+				canvas_add_node_at(app, mworld.x, mworld.y);
+				now = 0;
 			} else {
 				if(!(input->mods & PLATFORM_MOD_SHIFT)) {
 					diagram_clear_selection(dia);
@@ -1202,23 +1318,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					f32 dx = want_x - app->canvas_drag_applied_x;
 					f32 dy = want_y - app->canvas_drag_applied_y;
 					if(fabsf(dx) > 0.001f || fabsf(dy) > 0.001f) {
-						for(u32 i = 0; i < dia->node_count; ++i) {
-							if(!dia->nodes[i].alive || !dia->nodes[i].selected) continue;
-							// avoid double-moving child if parent module is also selected
-							if(dia->nodes[i].parent >= 0 && dia->nodes[dia->nodes[i].parent].selected) continue;
-							diagram_move_node(dia, (s32)i, dx, dy);
-						}
-						// bends and messages whose both ends moved go along
-						for(u32 i = 0; i < dia->edge_count; ++i) {
-							DiagramEdge *e = &dia->edges[i];
-							if(!e->alive || (!e->waypoint_count && !diagram_edge_is_message(dia, (s32)i))) continue;
-							b32 moved_src = false, moved_dst = false;
-							for(s32 p = e->src; p >= 0 && !moved_src; p = dia->nodes[p].parent) moved_src = dia->nodes[p].selected;
-							for(s32 p = e->dst; p >= 0 && !moved_dst; p = dia->nodes[p].parent) moved_dst = dia->nodes[p].selected;
-							if(!moved_src || !moved_dst) continue;
-							for(u32 w = 0; w < e->waypoint_count; ++w) { e->waypoints[w].x += dx; e->waypoints[w].y += dy; }
-							if(diagram_edge_is_message(dia, (s32)i)) e->msg_y += dy;
-						}
+						canvas_move_selection(app, dx, dy);
 						app->canvas_drag_applied_x = want_x;
 						app->canvas_drag_applied_y = want_y;
 					}
@@ -1265,6 +1365,31 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				if(!input->mouse[0].ended_down) {
 					++dia->version;
 					dia->dirty = true;
+					app->canvas_drag = CANVAS_DRAG_NONE;
+				}
+			} break;
+
+			case CANVAS_DRAG_ENDPOINT: {
+				s32 ei = app->canvas_drag_edge;
+				if(ei < 0 || ei >= (s32)dia->edge_count || !dia->edges[ei].alive) { app->canvas_drag = CANVAS_DRAG_NONE; break; }
+				app->canvas_cursor = PLATFORM_CURSOR_CROSSHAIR;
+				if(!input->mouse[0].ended_down) {
+					DiagramEdge *e      = &dia->edges[ei];
+					s32          target = diagram_hit_test_node(dia, mworld.x, mworld.y);
+					b32          is_dst = (app->canvas_drag_bend == 2);
+					s32          other  = is_dst ? e->src : e->dst;
+					s32          now_at = is_dst ? e->dst : e->src;
+					if(target >= 0 && target != now_at && target != other) {
+						diagram_push_undo(dia);
+						if(is_dst) { e->dst = target; e->dst_member = -1; e->dst_port = 0; }
+						else       { e->src = target; e->src_member = -1; e->src_port = 0; }
+						e->waypoint_count = 0; // bends were laid out for the old end
+						++dia->version;
+						dia->dirty = true;
+						app_message(app, "reconnected: %s %s %s", dia->nodes[e->src].name, edge_kind_symbol(e->kind), dia->nodes[e->dst].name);
+					} else if(target == other && target >= 0) {
+						app_message(app, "an edge needs two different nodes");
+					}
 					app->canvas_drag = CANVAS_DRAG_NONE;
 				}
 			} break;
@@ -1377,6 +1502,24 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	draw_canvas_layers(app, view, rect);
 	draw_bend_handles(app, input, view, rect);
 
+	// an empty diagram says how to start
+	if(dia->live_nodes == 0 && !app->exporting) {
+		const char *lines[] = {
+			"empty diagram",
+			"double click or press a to add a node",
+			":open a file, drop one on the window, or :tpl uml for an example",
+			"F1 for the manual",
+		};
+		f32 y = (rect.y0 + rect.y1) * 0.5f - 2.0f * UI_ROW_H;
+		for(u32 i = 0; i < ArrayCount(lines); ++i) {
+			String8 line = str8((char *)lines[i]);
+			f32     size = i == 0 ? UI_FONT + 3.0f : UI_FONT;
+			f32     w    = font_measure(fonts, FONT_REGULAR, size, line);
+			draw_text(d, fonts, FONT_REGULAR, size, (rect.x0 + rect.x1 - w) * 0.5f, y, line, i == 0 ? COLOR_TEXT_DIM : COLOR_TEXT_FAINT);
+			y += UI_ROW_H * (i == 0 ? 1.4f : 1.0f);
+		}
+	}
+
 	// 4. Smart alignment guides
 	if(guide_has_x) {
 		Vec2f g = canvas_w2s(view, rect, guide_x, 0);
@@ -1402,6 +1545,21 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 		f32 dx = to.x - from.x, dy = to.y - from.y;
 		f32 len = Max(sqrtf(dx * dx + dy * dy), 1.0f);
 		draw_arrow(d, to.x - dx / len * 12.0f, to.y - dy / len * 12.0f, to.x, to.y, 6.0f, 1.8f, DRAW_ARROW_CHEVRON, COLOR_ACCENT);
+	}
+
+	// Rubber band while dragging an edge's end: from the end that stays, the target node lit
+	if(app->canvas_drag == CANVAS_DRAG_ENDPOINT && app->canvas_drag_view == vi && app->canvas_drag_edge >= 0 && dia->edges[app->canvas_drag_edge].alive) {
+		DiagramEdge *e     = &dia->edges[app->canvas_drag_edge];
+		DiagramNode *keep  = &dia->nodes[app->canvas_drag_bend == 2 ? e->src : e->dst];
+		Vec2f        from  = canvas_w2s(view, rect, keep->x + keep->w * 0.5f, keep->y + keep->h * 0.5f);
+		s32          over  = diagram_hit_test_node(dia, mworld.x, mworld.y);
+		if(over >= 0) {
+			DiagramNode *on = &dia->nodes[over];
+			Vec2f a = canvas_w2s(view, rect, on->x, on->y), b = canvas_w2s(view, rect, on->x + on->w, on->y + on->h);
+			draw_border(d, Rect{a.x - 3, a.y - 3, b.x + 3, b.y + 3}, COLOR_ACCENT, 0, 2.0f);
+		}
+		draw_line_dashed(d, from.x, from.y, input->mouse_x, input->mouse_y, 1.8f, 8.0f, 0.0f, COLOR_ACCENT);
+		draw_circle(d, input->mouse_x, input->mouse_y, 4.5f, COLOR_ACCENT);
 	}
 
 	// Marquee selection rectangle

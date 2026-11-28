@@ -16,6 +16,7 @@ struct WaylandState {
 	struct wp_cursor_shape_manager_v1  *cursor_shape_manager;
 	struct zxdg_decoration_manager_v1  *decoration_manager;
 	struct wl_data_device_manager      *data_device_manager;
+	struct zwp_pointer_gestures_v1     *pointer_gestures;
 	u32 compositor_version;
 	u32 layer_shell_version;
 
@@ -41,6 +42,8 @@ struct WaylandState {
 	struct wl_keyboard                *keyboard;
 	struct wl_pointer                 *pointer;
 	struct wp_cursor_shape_device_v1  *cursor_shape_device;
+	struct zwp_pointer_gesture_pinch_v1 *pinch;
+	f32                                pinch_scale; // the gesture's scale at the last update
 	struct xkb_context                *xkb_context;
 	struct xkb_keymap                 *xkb_keymap;
 	struct xkb_state                  *xkb_state;
@@ -101,6 +104,7 @@ internal void wayland_window_request_frame(PlatformWindow *window); // call righ
 internal void wayland_window_cancel_frame(PlatformWindow *window);  // the present didn't happen
 internal b32  wayland_window_frame_ready(PlatformWindow *window);
 internal void wayland_window_set_cursor(PlatformWindow *window, PlatformCursor cursor);
+internal void wayland_window_set_title(PlatformWindow *window, const char *title);
 internal void    wayland_clipboard_set(PlatformWindow *window, const char *data, u64 size);
 internal String8 wayland_clipboard_get(PlatformWindow *window, Arena *arena);
 
