@@ -84,6 +84,7 @@ struct Settings {
 	b32 show_shadows;
 	b32 smart_guides;
 	b32 floating_inspector;
+	b32 auto_revert;     // reload the open file when it changes on disk (no unsaved edits)
 	u32 port_visibility; // PortVis
 	u32 default_routing; // EdgeRouting (1..3)
 	u32 focus_hops;      // 1 or 2

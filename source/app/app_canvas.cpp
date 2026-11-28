@@ -1025,8 +1025,8 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				app->canvas_drag      = CANVAS_DRAG_RESIZE;
 				app->canvas_drag_view = vi;
 				app->canvas_drag_node = resize_node;
-				app->canvas_drag_last_wx = mworld.x;
-				app->canvas_drag_last_wy = mworld.y;
+				app->canvas_drag_grab_x = dia->nodes[resize_node].x + dia->nodes[resize_node].w - mworld.x;
+				app->canvas_drag_grab_y = dia->nodes[resize_node].y + dia->nodes[resize_node].h - mworld.y;
 			} else if(port_node >= 0) {
 				if(!dia->nodes[port_node].selected) {
 					diagram_clear_selection(dia);
@@ -1061,11 +1061,14 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				}
 
 				if(!toggled) {
+					b32 narrow = false;
 					if(input->mods & PLATFORM_MOD_SHIFT) {
 						hn->selected = !hn->selected;
 					} else if(!hn->selected) {
 						diagram_clear_selection(dia);
 						hn->selected = true;
+					} else {
+						narrow = true; // already selected: drag the group, or narrow to it on release
 					}
 					app->active_node    = hit_node;
 					app->card_dismissed = 0; // clicking it again brings a closed card back
@@ -1074,18 +1077,28 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 						// double-click opens inline rename!
 						start_edit(app, EDIT_NODE_NAME, hit_node, hn->name);
 						now = 0;
-					} else {
-						diagram_push_undo(dia);
-						app->canvas_drag         = CANVAS_DRAG_NODES;
-						app->canvas_drag_view    = vi;
-						app->canvas_drag_node    = hit_node;
-						app->canvas_drag_last_wx = mworld.x;
-						app->canvas_drag_last_wy = mworld.y;
+					} else if(hn->selected) {
+						// NOTE: undo is pushed once the drag really starts, a plain click leaves no step
+						app->canvas_drag           = CANVAS_DRAG_NODES;
+						app->canvas_drag_view      = vi;
+						app->canvas_drag_node      = hit_node;
+						app->canvas_drag_last_wx   = mworld.x;
+						app->canvas_drag_last_wy   = mworld.y;
+						app->canvas_drag_moved     = false;
+						app->canvas_drag_narrow    = narrow;
+						app->canvas_drag_applied_x = 0.0f;
+						app->canvas_drag_applied_y = 0.0f;
+						app->canvas_drag_guided_x  = false;
+						app->canvas_drag_guided_y  = false;
 					}
 				}
 			} else if(hit_edge >= 0) {
-				if(!(input->mods & PLATFORM_MOD_SHIFT)) diagram_clear_selection(dia);
-				dia->edges[hit_edge].selected = true;
+				if(input->mods & PLATFORM_MOD_SHIFT) {
+					dia->edges[hit_edge].selected = !dia->edges[hit_edge].selected;
+				} else {
+					diagram_clear_selection(dia);
+					dia->edges[hit_edge].selected = true;
+				}
 				app->active_edge    = hit_edge;
 				app->card_dismissed = 0;
 				app->active_node = -1;
@@ -1105,6 +1118,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					app->active_node = -1;
 					app->active_edge = -1;
 				}
+				for(u32 i = 0; i < dia->node_count && i < DIAGRAM_MAX_NODES; ++i) app->canvas_marquee_base[i] = dia->nodes[i].selected ? 1 : 0;
 				app->canvas_drag       = CANVAS_DRAG_MARQUEE;
 				app->canvas_drag_view  = vi;
 				app->canvas_marquee_x0 = mworld.x;
@@ -1141,10 +1155,53 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			} break;
 
 			case CANVAS_DRAG_NODES: {
+				s32 dn_i = app->canvas_drag_node;
+				if(dn_i < 0 || dn_i >= (s32)dia->node_count || !dia->nodes[dn_i].alive) { app->canvas_drag = CANVAS_DRAG_NONE; break; }
+				DiagramNode *dn = &dia->nodes[dn_i];
 				if(input->mouse[0].ended_down) {
-					f32 dx = mworld.x - app->canvas_drag_last_wx;
-					f32 dy = mworld.y - app->canvas_drag_last_wy;
-					if(fabsf(dx) > 0.01f || fabsf(dy) > 0.01f) {
+					if(!app->canvas_drag_moved) {
+						f32 px = input->mouse_x - app->canvas_press_x, py = input->mouse_y - app->canvas_press_y;
+						if(px * px + py * py < 4.0f * 4.0f) break; // still a click
+						app->canvas_drag_moved = true;
+						diagram_push_undo(dia);
+					}
+					app->canvas_cursor = PLATFORM_CURSOR_GRABBING;
+
+					// where the whole drag wants the selection, relative to the press
+					f32 want_x = mworld.x - app->canvas_drag_last_wx;
+					f32 want_y = mworld.y - app->canvas_drag_last_wy;
+
+					// smart guides: snap the dragged node's left / center / right (top / middle / bottom)
+					// onto another node's, the closest one within a few pixels wins
+					app->canvas_drag_guided_x = app->canvas_drag_guided_y = false;
+					if(ui_theme.smart_guides && !(input->mods & PLATFORM_MOD_ALT)) {
+						f32 base_x = dn->x - app->canvas_drag_applied_x + want_x;
+						f32 base_y = dn->y - app->canvas_drag_applied_y + want_y;
+						f32 thresh = 6.0f / Max(view->cam_zoom, 0.3f);
+						f32 best_x = thresh, best_y = thresh, snap_x = 0.0f, snap_y = 0.0f;
+						for(u32 i = 0; i < dia->node_count; ++i) {
+							DiagramNode *o = &dia->nodes[i];
+							if(!o->alive || o->selected || o->kind == NODE_MODULE || diagram_node_hidden(dia, (s32)i)) continue;
+							// skip nodes moving with the selection (children of a selected module)
+							b32 moving = false;
+							for(s32 p = o->parent; p >= 0 && !moving; p = dia->nodes[p].parent) moving = dia->nodes[p].selected;
+							if(moving) continue;
+							for(u32 a = 0; a < 3; ++a) {
+								f32 mine_x = base_x + dn->w * 0.5f * (f32)a, mine_y = base_y + dn->h * 0.5f * (f32)a;
+								f32 them_x = o->x + o->w * 0.5f * (f32)a,    them_y = o->y + o->h * 0.5f * (f32)a;
+								if(fabsf(them_x - mine_x) < best_x) { best_x = fabsf(them_x - mine_x); snap_x = them_x - mine_x; guide_x = them_x; app->canvas_drag_guided_x = true; }
+								if(fabsf(them_y - mine_y) < best_y) { best_y = fabsf(them_y - mine_y); snap_y = them_y - mine_y; guide_y = them_y; app->canvas_drag_guided_y = true; }
+							}
+						}
+						want_x += snap_x;
+						want_y += snap_y;
+						guide_has_x = app->canvas_drag_guided_x;
+						guide_has_y = app->canvas_drag_guided_y;
+					}
+
+					f32 dx = want_x - app->canvas_drag_applied_x;
+					f32 dy = want_y - app->canvas_drag_applied_y;
+					if(fabsf(dx) > 0.001f || fabsf(dy) > 0.001f) {
 						for(u32 i = 0; i < dia->node_count; ++i) {
 							if(!dia->nodes[i].alive || !dia->nodes[i].selected) continue;
 							// avoid double-moving child if parent module is also selected
@@ -1162,36 +1219,31 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 							for(u32 w = 0; w < e->waypoint_count; ++w) { e->waypoints[w].x += dx; e->waypoints[w].y += dy; }
 							if(diagram_edge_is_message(dia, (s32)i)) e->msg_y += dy;
 						}
-						app->canvas_drag_last_wx = mworld.x;
-						app->canvas_drag_last_wy = mworld.y;
+						app->canvas_drag_applied_x = want_x;
+						app->canvas_drag_applied_y = want_y;
 					}
-					// Smart alignment guides for active node
-					if(ui_theme.smart_guides && app->canvas_drag_node >= 0 && dia->nodes[app->canvas_drag_node].alive) {
-						DiagramNode *dn = &dia->nodes[app->canvas_drag_node];
-						f32 thresh = 6.0f / Max(view->cam_zoom, 0.3f);
-						for(u32 i = 0; i < dia->node_count; ++i) {
-							DiagramNode *o = &dia->nodes[i];
-							if(!o->alive || o->selected || o->kind == NODE_MODULE || diagram_node_hidden(dia, (s32)i)) continue;
-							if(!guide_has_x && fabsf(dn->x - o->x) < thresh) { guide_has_x = true; guide_x = o->x; }
-							else if(!guide_has_x && fabsf((dn->x + dn->w * 0.5f) - (o->x + o->w * 0.5f)) < thresh) { guide_has_x = true; guide_x = o->x + o->w * 0.5f; }
-							if(!guide_has_y && fabsf(dn->y - o->y) < thresh) { guide_has_y = true; guide_y = o->y; }
-							else if(!guide_has_y && fabsf((dn->y + dn->h * 0.5f) - (o->y + o->h * 0.5f)) < thresh) { guide_has_y = true; guide_y = o->y + o->h * 0.5f; }
-						}
-					}
-					app->canvas_cursor = PLATFORM_CURSOR_GRABBING;
 				} else {
-					// snap to grid on release
-					if(ui_theme.snap_to_grid && ui_theme.grid_size >= 8) {
-						f32 g = (f32)ui_theme.grid_size;
-						for(u32 i = 0; i < dia->node_count; ++i) {
-							if(!dia->nodes[i].alive || !dia->nodes[i].selected) continue;
-							dia->nodes[i].x = roundf(dia->nodes[i].x / g) * g;
-							dia->nodes[i].y = roundf(dia->nodes[i].y / g) * g;
+					if(app->canvas_drag_moved) {
+						// snap to grid on release, except along an axis a guide already lined up
+						if(ui_theme.snap_to_grid && ui_theme.grid_size >= 8) {
+							f32 g = (f32)ui_theme.grid_size;
+							for(u32 i = 0; i < dia->node_count; ++i) {
+								if(!dia->nodes[i].alive || !dia->nodes[i].selected) continue;
+								if(dia->nodes[i].parent >= 0 && dia->nodes[dia->nodes[i].parent].selected) continue;
+								f32 sx = app->canvas_drag_guided_x ? 0.0f : roundf(dia->nodes[i].x / g) * g - dia->nodes[i].x;
+								f32 sy = app->canvas_drag_guided_y ? 0.0f : roundf(dia->nodes[i].y / g) * g - dia->nodes[i].y;
+								if(sx != 0.0f || sy != 0.0f) diagram_move_node(dia, (s32)i, sx, sy);
+							}
 						}
+						diagram_fit_containers(dia);
+						diagram_fit_lifelines(dia);
+						++dia->version;
+						dia->dirty = true;
+					} else if(app->canvas_drag_narrow) {
+						// a click (no drag) into a multi selection selects just that node
+						diagram_clear_selection(dia);
+						dn->selected = true;
 					}
-					diagram_fit_containers(dia);
-					diagram_fit_lifelines(dia);
-					++dia->version;
 					app->canvas_drag = CANVAS_DRAG_NONE;
 				}
 			} break;
@@ -1244,10 +1296,19 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				if(input->mouse[0].ended_down && app->canvas_drag_node >= 0 && dia->nodes[app->canvas_drag_node].alive) {
 					DiagramNode *rn = &dia->nodes[app->canvas_drag_node];
 					rn->manual_size = true;
-					rn->w = Max(rn->min_w, mworld.x - rn->x);
-					rn->h = Max(rn->min_h, mworld.y - rn->y);
+					rn->w = Max(rn->min_w, mworld.x + app->canvas_drag_grab_x - rn->x);
+					rn->h = Max(rn->min_h, mworld.y + app->canvas_drag_grab_y - rn->y);
 					app->canvas_cursor = PLATFORM_CURSOR_RESIZE_NWSE;
 				} else {
+					// snap the dragged corner to the grid, like a moved node
+					if(app->canvas_drag_node >= 0 && dia->nodes[app->canvas_drag_node].alive && ui_theme.snap_to_grid && ui_theme.grid_size >= 8) {
+						DiagramNode *rn = &dia->nodes[app->canvas_drag_node];
+						f32 g = (f32)ui_theme.grid_size;
+						rn->w = Max(rn->min_w, roundf((rn->x + rn->w) / g) * g - rn->x);
+						rn->h = Max(rn->min_h, roundf((rn->y + rn->h) / g) * g - rn->y);
+					}
+					diagram_fit_containers(dia);
+					dia->dirty = true;
 					++dia->version;
 					app->canvas_drag = CANVAS_DRAG_NONE;
 				}
@@ -1301,7 +1362,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 						DiagramNode *n = &dia->nodes[i];
 						if(!n->alive || n->kind == NODE_MODULE || diagram_node_hidden(dia, (s32)i)) continue;
 						b32 inside = (n->x + n->w > mx0 && n->x < mx1 && n->y + n->h > my0 && n->y < my1);
-						n->selected = inside;
+						n->selected = inside || (i < DIAGRAM_MAX_NODES && app->canvas_marquee_base[i]);
 					}
 				} else {
 					app->canvas_drag = CANVAS_DRAG_NONE;

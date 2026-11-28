@@ -176,6 +176,7 @@ global_variable SettingDesc ui_setting_descs[] = {
 	SettingBool("node shadows", show_shadows, 0),
 	SettingBool("smart guides", smart_guides, "alignment hairlines while dragging"),
 	SettingBool("floating inspector", floating_inspector, "card next to the selection, I toggles"),
+	SettingBool("auto revert", auto_revert, "reload the file when it changes on disk, :e! by hand"),
 	SettingEnum("port handles", port_visibility, ui_port_names, "drag ports to connect nodes"),
 	SettingU32("focus hops", focus_hops, 1, 2, 1, "neighborhood depth for Focus mode (F)"),
 
@@ -242,6 +243,7 @@ internal void settings_default(Settings *settings)
 	settings->show_shadows     = true;
 	settings->smart_guides     = true;
 	settings->floating_inspector = true;
+	settings->auto_revert      = true;
 	settings->port_visibility  = PORT_VIS_HOVER;
 	settings->default_routing  = ROUTE_ORTHOGONAL;
 	settings->focus_hops       = 1;

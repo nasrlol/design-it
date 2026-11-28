@@ -399,6 +399,15 @@ CONTENTS
   text. Exporting without a window: design-it file.dit.txt --export=out.svg
   (also .mmd .puml .dit.txt); --export=out.png needs a display.
 
+  Reloading (like revert-buffer):
+  :e                       reload the open file; refuses with unsaved edits
+  :e! / :revert            reload it anyway, dropping the edits (u undoes)
+
+  When the open file changes on disk (an editor, git checkout, a script
+  writing it) and you have no unsaved edits, it reloads by itself. With
+  unsaved edits you get a message and :e! picks the new version.
+  :set auto revert=false turns the automatic reload off.
+
 
 14. THE .dit.txt TEXT FORMAT
 ----------------------------
@@ -474,6 +483,7 @@ CONTENTS
                                  (or scan a folder)
   :import <file>                 merge a file into this diagram
   :save [file]                   save (.dit binary, otherwise text)
+  :e [file] / :e! / :revert      reload the open file (or open one)
   :export <file> [opt]           .svg .png [scale] .mmd [style] .md .puml
   :doc                           edit the documentation (21)
   :link <path:line | url>        set the node's source link

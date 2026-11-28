@@ -2733,6 +2733,9 @@ global_variable const CommandDesc ui_commands[] = {
 	{"scan",    "<file_or_dir>",          "scan C/C++ headers into a live diagram",       1},
 	{"save",    "<path.dit|.dit.txt>",    "save diagram (binary or readable DSL)",        1},
 	{"open",    "<file>",                 "open .dit / .dit.txt / .mmd / .puml (or scan a folder)", 1},
+	{"e",       "[file]",                 "reload the open file (refuses with unsaved edits), or open one", 0},
+	{"e!",      "",                       "revert: reload the open file, dropping edits (u undoes)", 0},
+	{"revert",  "",                       "same as :e!",                                  0},
 	{"import",  "<file>",                 "merge a .dit.txt / .mmd / .puml into this diagram", 1},
 	{"export",  "<file> [opt]",           ".svg .png [scale] .mmd [class|flowchart|sequence] .md .puml .dit.txt", 1},
 	{"doc",     "",                       "edit the documentation of the selection (or the diagram)", 0},
@@ -2893,6 +2896,69 @@ internal b32 app_open_file(App *app, const char *path)
 	return false;
 }
 
+//- revert (emacs revert-buffer / vim :e!) and auto revert
+
+// NOTE: mtime + size, 0 when the file is gone. nanoseconds where stat has them
+internal u64 app_file_stamp(const char *path)
+{
+	struct stat st;
+	if(!path[0] || stat(path, &st) != 0) return 0;
+#if PLATFORM_LINUX
+	u64 mtime = (u64)st.st_mtim.tv_sec * 1000000000ull + (u64)st.st_mtim.tv_nsec;
+#elif PLATFORM_APPLE
+	u64 mtime = (u64)st.st_mtimespec.tv_sec * 1000000000ull + (u64)st.st_mtimespec.tv_nsec;
+#else
+	u64 mtime = (u64)st.st_mtime * 1000000000ull;
+#endif
+	return (mtime ^ ((u64)st.st_size << 40)) | 1;
+}
+
+internal void app_watch_reset(App *app)
+{
+	snprintf(app->watch_path, sizeof(app->watch_path), "%s", app->diagram->file_path);
+	app->watch_stamp = app_file_stamp(app->watch_path);
+}
+
+// NOTE: reload the open file in place: undoable (u brings the edits back), cameras stay put
+internal b32 app_revert(App *app, b32 quiet)
+{
+	Diagram *dia = app->diagram;
+	if(!dia->file_path[0]) { app_message(app, "no file to revert to (:open or :save one first)"); return false; }
+	char path[sizeof(dia->file_path)];
+	snprintf(path, sizeof(path), "%s", dia->file_path);
+	diagram_push_undo(dia);
+	if(!diagram_load_file(dia, path)) {
+		app_message(app, "could not reload %s", path);
+		return false;
+	}
+	app->active_node = app->active_edge = -1;
+	app_watch_reset(app);
+	app_message(app, quiet ? "reloaded %s (changed on disk)" : "reverted to %s", path);
+	return true;
+}
+
+// NOTE: polled twice a second. a clean diagram follows the file, one with unsaved edits only says so
+internal void app_watch_file(App *app)
+{
+	Diagram *dia = app->diagram;
+	u64      now = time_now_ns();
+	if(now < app->watch_next_ns) return;
+	app->watch_next_ns = now + 500ull * 1000000ull;
+
+	if(strcmp(app->watch_path, dia->file_path) != 0) { app_watch_reset(app); return; } // opened / saved as
+	if(!dia->file_path[0]) return;
+	u64 stamp = app_file_stamp(dia->file_path);
+	if(stamp == 0 || stamp == app->watch_stamp) return; // gone (mid save?) or unchanged
+	// NOTE: not under an open editor or a drag, try again next poll
+	if(app->overlay != UI_OVERLAY_NONE || app->canvas_drag != CANVAS_DRAG_NONE) return;
+	if(app->settings.auto_revert && !dia->dirty) {
+		app_revert(app, true);
+	} else {
+		app->watch_stamp = stamp; // say it once per change
+		app_message(app, "%s changed on disk%s, :e! reloads it", dia->file_path, dia->dirty ? " (you have unsaved edits)" : "");
+	}
+}
+
 internal void app_handle_drops(App *app, PlatformInput *input)
 {
 	if(input->drop_count == 0) return;
@@ -3003,10 +3069,16 @@ internal void command_run(App *app)
 		app_message(app, "scanned %s -> %u nodes, %u edges", arg, found, dia->live_edges);
 	} else if(!strcmp(text, "save")) {
 		const char *path = (arg && arg[0]) ? arg : (dia->file_path[0] ? dia->file_path : "diagram.dit.txt");
-		if(diagram_save_file(dia, path)) app_message(app, "saved %s", path);
+		if(diagram_save_file(dia, path)) { app_message(app, "saved %s", path); app_watch_reset(app); }
 		else app_message(app, "failed to save %s", path);
 	} else if(!strcmp(text, "help")) {
 		app_open_help(app, arg);
+	} else if(!strcmp(text, "e!") || !strcmp(text, "revert")) {
+		app_revert(app, false);
+	} else if(!strcmp(text, "e")) {
+		if(arg && arg[0]) app_open_file(app, arg);
+		else if(dia->dirty) app_message(app, "unsaved edits, :e! throws them away (u undoes that)");
+		else app_revert(app, false);
 	} else if(!strcmp(text, "open") && arg) {
 		app_open_file(app, arg);
 	} else if(!strcmp(text, "export") && arg) {
@@ -3171,8 +3243,18 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 	f32 size = UI_FONT + 1;
 	f32 base = ui_baseline(app, FONT_MONO, size, box.y0, 40);
 	f32 lw   = draw_text(d, fonts, FONT_MONO, size, box.x0 + 14, base, label, COLOR_TEXT_DIM);
-	f32 tw   = draw_text(d, fonts, FONT_MONO, size, box.x0 + 14 + lw, base, ToString8Size(app->input, app->input_size), COLOR_TEXT);
-	draw_rect(d, Rect{box.x0 + 15 + lw + tw, box.y0 + 11, box.x0 + 23 + lw + tw, box.y0 + 29}, 0xFFFFFF99u, 0);
+	{
+		// NOTE: clip to the box and scroll left once the text is wider, so the caret stays in view
+		String8 text  = ToString8Size(app->input, app->input_size);
+		Rect    field = {box.x0 + 14 + lw, box.y0, box.x1 - 14, box.y0 + 40};
+		f32     tw    = font_measure(fonts, FONT_MONO, size, text);
+		f32     shift = Max(tw + 9.0f - rect_w(field), 0.0f);
+		f32     x     = field.x0 - shift;
+		draw_clip_push(d, field);
+		draw_text(d, fonts, FONT_MONO, size, x, base, text, COLOR_TEXT);
+		draw_rect(d, Rect{x + tw + 1, box.y0 + 11, x + tw + 9, box.y0 + 29}, 0xFFFFFF99u, 0);
+		draw_clip_pop(d);
+	}
 
 	f32 y = box.y0 + 40;
 	if(completions) {
@@ -3735,6 +3817,7 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 	}
 
 	app_handle_drops(app, &input);
+	app_watch_file(app);
 
 	u64 t_keys = time_now_ns();
 	ui_keyboard(app, &input);

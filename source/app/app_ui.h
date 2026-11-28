@@ -277,6 +277,20 @@ struct App {
 	b32            exporting;         // drawing a png tile: no selection, hover or handles
 	f32            canvas_press_x, canvas_press_y; // where the last canvas button press started
 	u32            canvas_cursor;
+	// NOTE: node drags start past a few pixels (a click selects, it never nudges), move by the
+	// total offset from the press so guides can snap it, and a click into a multi selection
+	// without moving narrows it to that node on release
+	b32            canvas_drag_moved;
+	b32            canvas_drag_narrow;
+	b32            canvas_drag_guided_x, canvas_drag_guided_y;
+	f32            canvas_drag_applied_x, canvas_drag_applied_y;
+	f32            canvas_drag_grab_x, canvas_drag_grab_y; // resize: handle offset from the mouse
+	u8             canvas_marquee_base[DIAGRAM_MAX_NODES]; // shift+marquee adds to this selection
+
+	//- file watch (auto revert): the open file's stamp as last loaded / saved / seen
+	char           watch_path[512];
+	u64            watch_stamp;
+	u64            watch_next_ns;
 
 	//- vim state
 	u32  count;
