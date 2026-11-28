@@ -107,7 +107,10 @@ fi
 
 # NOTE: the binary defines malloc & co (heap profiling), export them so every library binds to them
 EXPORTS=""
-for symbol in malloc calloc realloc free memalign aligned_alloc posix_memalign; do EXPORTS+=" -Wl,--export-dynamic-symbol=${symbol}"; done
+case "$CXX" in
+	*zig*) EXPORTS="-rdynamic" ;; # zig's linker has no --export-dynamic-symbol, export everything
+	*)     for symbol in malloc calloc realloc free memalign aligned_alloc posix_memalign; do EXPORTS+=" -Wl,--export-dynamic-symbol=${symbol}"; done ;;
+esac
 
 time $CXX $INCLUDES $CFLAGS -no-pie "${SOURCE_DIR}/app/app.cpp" $PROTO_OBJS $LINKER $EXPORTS -o "${BUILD_DIR}/${TARGET}" $LIBS
 
