@@ -203,3 +203,55 @@ Pipe the generated file straight into `design-it`:
 python3 gen_diagram.py < services.json > services.dit.txt
 design-it services.dit.txt
 ```
+
+---
+
+## Documentation, source links, bends and sequences
+
+```text
+diagram "Login" routing=orthogonal repo="https://github.com/you/project" ref="main"
+doc """
+  Diagram level documentation. Line breaks are kept,
+  the block's indentation is removed.
+"""
+
+struct "Queue" id=queue link="src/queue.h:42" x=0 y=0 {
+  doc """
+    Lock free single producer / single consumer ring.
+  """
+}
+class "Worker" id=worker x=400 y=0
+
+queue -> worker : "feeds" via=200,100;200,40 {
+  doc """
+    Why this relationship exists.
+  """
+}
+
+lifeline "Client" id=client x=0 y=300
+lifeline "Server" id=server x=300 y=300
+client ->> server : "GET /" y=400
+server -->> client : "200" y=444
+```
+
+- `doc """ ... """`: on the diagram (top level), inside a node body, or inside an edge's `{ }` body.
+- `link=`: `path/in/repo.c:42`, `file.c#L42` or a full url. `gx` opens it online (needs `repo=`),
+  `gf` opens the local file (set `DESIGN_IT_EDITOR="code -g {file}:{line}"` to land on the line).
+- `repo=` / `ref=` / `root=`: where links open online and on disk. `:repo detect` reads them from `.git`.
+- `via=x,y;x,y`: the bends of an edge (up to 8).
+- `lifeline` / `actor` nodes with `->>` (message), `-->>` (reply) and `~>` (async) edges; `y=` is the
+  message's height.
+
+## Mermaid & PlantUML
+
+```sh
+design-it diagram.mmd                         # open (also .mermaid, .puml, .plantuml)
+design-it diagram.dit.txt --export=out.mmd    # class / flowchart / sequence, picked from the diagram
+design-it diagram.dit.txt --export=out.mmd --export-style=flowchart
+design-it diagram.dit.txt --export=README.md  # mermaid in a ```mermaid block
+design-it diagram.dit.txt --export=out.puml
+design-it diagram.dit.txt --export=out.png --export-style=2   # needs a display
+```
+
+In the app: `:open`, `:import` (merge into the current diagram), `:export`, or paste Mermaid /
+PlantUML text straight onto the canvas with `p` / `Ctrl+V`.

@@ -1,11 +1,11 @@
 //- names & labels
 
 global_variable const char *diagram_node_kind_names[NODE_KIND_COUNT] = {
-	"struct", "class", "interface", "enum", "module", "system", "storage", "state", "note",
+	"struct", "class", "interface", "enum", "module", "system", "storage", "state", "note", "lifeline", "actor",
 };
 
 global_variable const char *diagram_node_kind_badges[NODE_KIND_COUNT] = {
-	"STRUCT", "CLASS", "IFACE", "ENUM", "MODULE", "SYSTEM", "STORE", "STATE", "NOTE",
+	"STRUCT", "CLASS", "IFACE", "ENUM", "MODULE", "SYSTEM", "STORE", "STATE", "NOTE", "PART", "ACTOR",
 };
 
 global_variable const char *diagram_border_style_names[BORDER_STYLE_COUNT] = {
@@ -13,11 +13,11 @@ global_variable const char *diagram_border_style_names[BORDER_STYLE_COUNT] = {
 };
 
 global_variable const char *diagram_edge_kind_names[EDGE_KIND_COUNT] = {
-	"association", "dependency", "inheritance", "implements", "composition", "aggregation", "dataflow", "async", "bidirectional", "link",
+	"association", "dependency", "inheritance", "implements", "composition", "aggregation", "dataflow", "async", "bidirectional", "link", "message", "reply",
 };
 
 global_variable const char *diagram_edge_kind_symbols[EDGE_KIND_COUNT] = {
-	"->", "..>", "-|>", "..|>", "*->", "o->", "==>", "~>", "<->", "--",
+	"->", "..>", "-|>", "..|>", "*->", "o->", "==>", "~>", "<->", "--", "->>", "-->>",
 };
 
 global_variable const char *diagram_edge_routing_names[ROUTE_COUNT] = {
@@ -35,6 +35,19 @@ internal const char *edge_kind_name(u32 kind) { return kind < EDGE_KIND_COUNT ? 
 internal const char *edge_kind_symbol(u32 kind) { return kind < EDGE_KIND_COUNT ? diagram_edge_kind_symbols[kind] : "?"; }
 internal const char *edge_routing_name(u32 routing) { return routing < ROUTE_COUNT ? diagram_edge_routing_names[routing] : "?"; }
 internal const char *port_side_name(u32 port) { return port < PORT_COUNT ? diagram_port_side_names[port] : "?"; }
+internal b32 node_kind_is_lifeline(u32 kind) { return kind == NODE_LIFELINE || kind == NODE_ACTOR; }
+internal b32 edge_kind_is_message(u32 kind) { return kind == EDGE_MESSAGE || kind == EDGE_REPLY; }
+
+// NOTE: an edge is drawn as a sequence message (horizontal at msg_y) when it is a message kind, or
+// when it runs between two lifelines (an async ~> between participants is a message too)
+internal b32 diagram_edge_is_message(Diagram *d, s32 edge_index)
+{
+	if(edge_index < 0 || edge_index >= (s32)d->edge_count) return false;
+	DiagramEdge *e = &d->edges[edge_index];
+	if(e->src < 0 || e->dst < 0) return false;
+	b32 both = node_kind_is_lifeline(d->nodes[e->src].kind) && node_kind_is_lifeline(d->nodes[e->dst].kind);
+	return both || (edge_kind_is_message(e->kind) && (node_kind_is_lifeline(d->nodes[e->src].kind) || node_kind_is_lifeline(d->nodes[e->dst].kind)));
+}
 
 //- helpers
 
@@ -72,6 +85,8 @@ internal void diagram_init(Arena *arena, Diagram *d)
 	d->edges           = PushArrayZero(arena, DiagramEdge, d->edge_cap);
 	d->sections        = PushArrayZero(arena, NodeSection, d->section_cap);
 	d->members         = PushArrayZero(arena, NodeMember, d->member_cap);
+	d->text_cap        = DIAGRAM_TEXT_CAP;
+	d->text            = PushArrayZero(arena, char, d->text_cap);
 	d->next_id         = 1;
 	d->default_routing = ROUTE_ORTHOGONAL;
 	d->focus_hops      = 1;
@@ -79,6 +94,26 @@ internal void diagram_init(Arena *arena, Diagram *d)
 	for(u32 i = 0; i < DIAGRAM_UNDO_LEVELS; ++i) {
 		d->undo_arenas[i] = ArenaCreate(MiB(4));
 	}
+}
+
+// NOTE: a diagram without undo history, for scratch work (pasting foreign formats)
+internal void diagram_init_scratch(Arena *arena, Diagram *d)
+{
+	MemSetZero(d, sizeof(*d));
+	d->arena           = arena;
+	d->node_cap        = DIAGRAM_MAX_NODES;
+	d->edge_cap        = DIAGRAM_MAX_EDGES;
+	d->section_cap     = DIAGRAM_MAX_SECTIONS;
+	d->member_cap      = DIAGRAM_MAX_MEMBERS;
+	d->nodes           = PushArrayZero(arena, DiagramNode, d->node_cap);
+	d->edges           = PushArrayZero(arena, DiagramEdge, d->edge_cap);
+	d->sections        = PushArrayZero(arena, NodeSection, d->section_cap);
+	d->members         = PushArrayZero(arena, NodeMember, d->member_cap);
+	d->text_cap        = DIAGRAM_TEXT_CAP;
+	d->text            = PushArrayZero(arena, char, d->text_cap);
+	d->next_id         = 1;
+	d->default_routing = ROUTE_ORTHOGONAL;
+	d->focus_hops      = 1;
 }
 
 internal void diagram_clear(Diagram *d)
@@ -95,6 +130,12 @@ internal void diagram_clear(Diagram *d)
 	d->member_count  = 0;
 	d->tag_count     = 0;
 	d->next_id       = 1;
+	d->text_size     = 0;
+	d->doc_off       = 0;
+	d->doc_len       = 0;
+	d->repo[0]       = 0;
+	d->repo_ref[0]   = 0;
+	d->repo_root[0]  = 0;
 	d->dirty         = false;
 	d->focus_mode    = false;
 	++d->version;
@@ -151,8 +192,8 @@ internal s32 diagram_add_node(Diagram *d, NodeKind kind, const char *name, f32 x
 	n->parent        = -1;
 	n->x             = x;
 	n->y             = y;
-	n->w             = (kind == NODE_MODULE) ? 320.0f : ((kind == NODE_STATE) ? 160.0f : 220.0f);
-	n->h             = (kind == NODE_MODULE) ? 220.0f : 64.0f;
+	n->w             = (kind == NODE_MODULE) ? 320.0f : ((kind == NODE_STATE || node_kind_is_lifeline(kind)) ? 160.0f : 220.0f);
+	n->h             = (kind == NODE_MODULE) ? 220.0f : (node_kind_is_lifeline(kind) ? 320.0f : 64.0f);
 	n->first_section = -1;
 	n->last_section  = -1;
 	snprintf(n->name, sizeof(n->name), "%s", (name && name[0]) ? name : node_kind_name(kind));
@@ -347,6 +388,18 @@ internal s32 diagram_duplicate_node(Diagram *d, s32 node_index, f32 dx, f32 dy)
 	MemCpy(dst->stereotype, src.stereotype, sizeof(dst->stereotype));
 	MemCpy(dst->tag, src.tag, sizeof(dst->tag));
 	MemCpy(dst->note, src.note, sizeof(dst->note));
+	MemCpy(dst->link, src.link, sizeof(dst->link));
+	dst->doc_off      = 0;
+	dst->doc_len      = 0;
+	if(src.doc_len) {
+		// NOTE: copy out first, setting the doc may compact the heap under the source pointer
+		ScratchArena scratch = ScratchGet();
+		String8 doc  = diagram_doc(d, src.doc_off, src.doc_len);
+		char   *text = PushArray(scratch.arena, char, doc.size + 1);
+		MemCpy(text, doc.data, doc.size);
+		diagram_set_doc(d, &d->nodes[copy].doc_off, &d->nodes[copy].doc_len, text, doc.size);
+		scratch_end(&scratch);
+	}
 
 	for(s32 s = src.first_section; s >= 0; s = d->sections[s].next) {
 		NodeSection sec = d->sections[s];
@@ -366,6 +419,8 @@ internal s32 diagram_add_edge(Diagram *d, s32 src, s32 dst, EdgeKind kind, const
 {
 	if(src < 0 || src >= (s32)d->node_count || !d->nodes[src].alive) return -1;
 	if(dst < 0 || dst >= (s32)d->node_count || !d->nodes[dst].alive) return -1;
+	b32 message = node_kind_is_lifeline(d->nodes[src].kind) && node_kind_is_lifeline(d->nodes[dst].kind);
+	f32 msg_y   = message ? diagram_next_message_y(d) : 0.0f;
 	s32 slot = -1;
 	for(u32 i = 0; i < d->edge_count; ++i) {
 		if(!d->edges[i].alive) { slot = (s32)i; break; }
@@ -387,6 +442,7 @@ internal s32 diagram_add_edge(Diagram *d, s32 src, s32 dst, EdgeKind kind, const
 	e->src_member = -1;
 	e->dst_member = -1;
 	if(label) snprintf(e->label, sizeof(e->label), "%s", label);
+	e->msg_y      = msg_y;
 	++d->live_edges;
 	d->dirty = true;
 	++d->version;
@@ -416,6 +472,102 @@ internal void diagram_move_node(Diagram *d, s32 node_index, f32 dx, f32 dy)
 		}
 	}
 	d->dirty = true;
+}
+
+//- documentation text heap
+// NOTE: docs are variable length, so they don't live in the fixed size node / edge structs. one
+// flat heap per diagram, appended to on every edit (old text becomes garbage), compacted when it
+// fills up. undo snapshots copy the used prefix, so restoring a snapshot restores the text too.
+
+internal String8 diagram_doc(Diagram *d, u32 off, u32 len)
+{
+	if(!len || !d->text || (u64)off + len > d->text_size) return str8_zero();
+	return ToString8Size((u8 *)d->text + off, len);
+}
+
+internal void diagram_compact_text(Diagram *d)
+{
+	if(!d->text) return;
+	ScratchArena scratch = ScratchGet();
+	char *fresh = PushArray(scratch.arena, char, d->text_cap);
+	u32   size  = 0;
+#define DIAGRAM_MOVE_DOC(off, len) \
+	if((len) && (u64)(off) + (len) <= d->text_size && size + (len) <= d->text_cap) { MemCpy(fresh + size, d->text + (off), (len)); (off) = size; size += (len); } else { (off) = 0; (len) = 0; }
+	DIAGRAM_MOVE_DOC(d->doc_off, d->doc_len);
+	for(u32 i = 0; i < d->node_count; ++i) {
+		if(!d->nodes[i].alive) { d->nodes[i].doc_off = d->nodes[i].doc_len = 0; continue; }
+		DIAGRAM_MOVE_DOC(d->nodes[i].doc_off, d->nodes[i].doc_len);
+	}
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		if(!d->edges[i].alive) { d->edges[i].doc_off = d->edges[i].doc_len = 0; continue; }
+		DIAGRAM_MOVE_DOC(d->edges[i].doc_off, d->edges[i].doc_len);
+	}
+#undef DIAGRAM_MOVE_DOC
+	MemCpy(d->text, fresh, size);
+	d->text_size = size;
+	scratch_end(&scratch);
+}
+
+// NOTE: trailing whitespace / newlines are trimmed. empty text clears the doc. false = heap full
+internal b32 diagram_set_doc(Diagram *d, u32 *off, u32 *len, const char *text, u64 size)
+{
+	while(size > 0 && (text[size - 1] == '\n' || text[size - 1] == '\r' || text[size - 1] == ' ' || text[size - 1] == '\t')) --size;
+	if(!d->text || size == 0) {
+		*off = 0;
+		*len = 0;
+		d->dirty = true;
+		++d->version;
+		return size == 0;
+	}
+	if((u64)d->text_size + size > d->text_cap) {
+		*len = 0; // the old text is garbage either way
+		diagram_compact_text(d);
+		if((u64)d->text_size + size > d->text_cap) return false;
+	}
+	MemCpy(d->text + d->text_size, text, size);
+	*off = d->text_size;
+	*len = (u32)size;
+	d->text_size += (u32)size;
+	d->dirty = true;
+	++d->version;
+	return true;
+}
+
+//- sequence diagrams
+
+// NOTE: every lifeline reaches down past the lowest message, all of them to the same line (the
+// usual uml look), at least 220 long
+internal void diagram_fit_lifelines(Diagram *d)
+{
+	f32 lowest = -1e9f;
+	for(u32 e = 0; e < d->edge_count; ++e) {
+		DiagramEdge *ed = &d->edges[e];
+		if(!ed->alive || !diagram_edge_is_message(d, (s32)e)) continue;
+		lowest = Max(lowest, ed->msg_y + ((ed->src == ed->dst) ? 64.0f : 44.0f));
+	}
+	for(u32 i = 0; i < d->node_count; ++i) {
+		DiagramNode *n = &d->nodes[i];
+		if(!n->alive || !node_kind_is_lifeline(n->kind)) continue;
+		f32 bottom = Max(n->y + n->header_h + 160.0f, lowest);
+		f32 h = Max(bottom - n->y, 220.0f);
+		if(!n->manual_size || n->h < h) n->h = h;
+		n->min_h = Min(n->min_h, h);
+	}
+}
+
+// NOTE: where a new message goes: one step below the lowest message (or below the headers)
+internal f32 diagram_next_message_y(Diagram *d)
+{
+	f32 y = -1e9f;
+	f32 top = 1e9f;
+	for(u32 i = 0; i < d->node_count; ++i) {
+		if(d->nodes[i].alive && node_kind_is_lifeline(d->nodes[i].kind)) top = Min(top, d->nodes[i].y + d->nodes[i].header_h);
+	}
+	for(u32 e = 0; e < d->edge_count; ++e) {
+		if(d->edges[e].alive && diagram_edge_is_message(d, (s32)e)) y = Max(y, d->edges[e].msg_y + (d->edges[e].src == d->edges[e].dst ? 20.0f : 0.0f));
+	}
+	if(y < -1e8f) return (top < 1e8f) ? top + 48.0f : 80.0f;
+	return y + 44.0f;
 }
 
 //- selection & filtering
@@ -553,7 +705,22 @@ internal void diagram_measure_node(Diagram *d, s32 node_index)
 	f32 header_h = n->stereotype[0] ? 44.0f : 32.0f;
 	if(n->kind == NODE_MODULE) header_h = 30.0f;
 	if(n->kind == NODE_STATE)  header_h = n->stereotype[0] ? 42.0f : 34.0f;
+	if(n->kind == NODE_ACTOR)  header_h = n->stereotype[0] ? 74.0f : 62.0f; // stick figure + name
 	n->header_h = header_h;
+
+	// NOTE: a lifeline is its header box plus the line below it, the height comes from its
+	// messages (diagram_fit_lifelines), never from compartments
+	if(node_kind_is_lifeline(n->kind)) {
+		f32 lw = Max(120.0f, (f32)strlen(n->name) * 8.2f + 32.0f);
+		if(n->stereotype[0]) lw = Max(lw, (f32)strlen(n->stereotype) * 7.0f + 28.0f);
+		lw       = Min(lw, 320.0f);
+		n->min_w = lw;
+		n->min_h = header_h + 60.0f;
+		if(!n->manual_size) n->w = lw;
+		else n->w = Max(n->w, lw);
+		n->h = Max(n->h, n->min_h);
+		return;
+	}
 
 	f32 char_w = 7.4f;
 	f32 min_w  = (n->kind == NODE_STATE) ? 148.0f : 196.0f;
@@ -651,6 +818,11 @@ internal void diagram_capture_snapshot(Diagram *d, u32 slot)
 	s->section_count = d->section_count;
 	s->member_count  = d->member_count;
 	s->next_id       = d->next_id;
+	s->text_size     = d->text_size;
+	s->doc_off       = d->doc_off;
+	s->doc_len       = d->doc_len;
+	s->text          = s->text_size ? PushArray(a, char, s->text_size) : NULL;
+	if(s->text_size) MemCpy(s->text, d->text, s->text_size);
 	s->nodes         = s->node_count ? PushArray(a, DiagramNode, s->node_count) : NULL;
 	s->edges         = s->edge_count ? PushArray(a, DiagramEdge, s->edge_count) : NULL;
 	s->sections      = s->section_count ? PushArray(a, NodeSection, s->section_count) : NULL;
@@ -673,6 +845,10 @@ internal void diagram_restore_snapshot(Diagram *d, DiagramSnapshot *s)
 	d->section_count = Min(s->section_count, d->section_cap);
 	d->member_count  = Min(s->member_count, d->member_cap);
 	d->next_id       = s->next_id;
+	d->text_size     = Min(s->text_size, d->text_cap);
+	d->doc_off       = s->doc_off;
+	d->doc_len       = s->doc_len;
+	if(d->text_size && s->text) MemCpy(d->text, s->text, d->text_size);
 	if(d->node_count && s->nodes)       MemCpy(d->nodes, s->nodes, sizeof(DiagramNode) * d->node_count);
 	if(d->edge_count && s->edges)       MemCpy(d->edges, s->edges, sizeof(DiagramEdge) * d->edge_count);
 	if(d->section_count && s->sections) MemCpy(d->sections, s->sections, sizeof(NodeSection) * d->section_count);

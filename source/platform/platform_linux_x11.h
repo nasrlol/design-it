@@ -21,6 +21,14 @@ struct X11State {
 	     net_wm_window_type_utility, motif_wm_hints, utf8_string, net_wm_pid;
 	Atom xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_leave, xdnd_drop, xdnd_finished,
 	     xdnd_selection, xdnd_type_list, xdnd_action_copy, uri_list;
+	Atom clipboard, targets, clip_property, text_plain_utf8, incr;
+
+	//- clipboard: we own CLIPBOARD while clip_owned, serving clip_data on SelectionRequest
+	char *clip_data;
+	u64   clip_size;
+	b32   clip_owned;
+	b32   clip_pending;
+	Time  last_time;
 
 	//- drag and drop
 	Window xdnd_source;
@@ -55,5 +63,7 @@ internal void x11_window_close(PlatformWindow *window);
 internal void x11_window_begin_move(PlatformWindow *window);
 internal void x11_window_toggle_maximized(PlatformWindow *window);
 internal void x11_window_set_cursor(PlatformWindow *window, PlatformCursor cursor);
+internal void    x11_clipboard_set(PlatformWindow *window, const char *data, u64 size);
+internal String8 x11_clipboard_get(PlatformWindow *window, Arena *arena);
 
 #endif // PLATFORM_LINUX_X11_H

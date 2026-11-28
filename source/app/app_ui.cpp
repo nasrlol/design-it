@@ -667,6 +667,7 @@ global_variable const BaseView ui_base_views[] = {
 	{VIEW_VIEWS,     "views",     "Views"},
 	{VIEW_STATUS,    "status",    "Status"},
 	{VIEW_HELP,      "help",      "Help"},
+	{VIEW_DOCS,      "docs",      "Docs"},
 };
 
 internal u32 view_types(ViewType *out)
@@ -712,7 +713,8 @@ internal b32 view_resolve(const char *name, ViewType *out)
 	return hits == 1;
 }
 
-//- include the canvas renderer now that helpers & layout functions exist
+//- docs, links, clipboard and png export, then the canvas renderer
+#include "app_features.cpp"
 #include "app_canvas.cpp"
 
 //- watch-style table rows & columns
@@ -733,7 +735,18 @@ typedef enum RowKind {
 	ROW_VIEW_TYPE,
 	ROW_STATUS,
 	ROW_HEADER,
+	ROW_DOC_FIELD,  // docs view: a = DocField
+	ROW_DOC_LINE,   // docs view: a = offset into the doc text, b = length
 } RowKind;
+
+typedef enum DocField {
+	DOC_FIELD_TITLE,
+	DOC_FIELD_LINK,
+	DOC_FIELD_URL,
+	DOC_FIELD_REPO,
+	DOC_FIELD_HEADING,
+	DOC_FIELD_EMPTY,
+} DocField;
 
 typedef struct Row Row;
 struct Row {
@@ -775,6 +788,15 @@ typedef enum InspField {
 	INSP_E_DST_MULT,
 	INSP_E_TAG,
 	INSP_E_COLOR,
+	// docs & links (appended so the old values keep their numbers)
+	INSP_N_LINK,
+	INSP_N_DOC,
+	INSP_E_DOC,
+	INSP_E_BENDS,
+	INSP_DOC,
+	INSP_REPO,
+	INSP_REF,
+	INSP_ROOT,
 } InspField;
 
 typedef enum StatusItem {
@@ -828,6 +850,9 @@ internal u32 view_columns(ViewKind kind, Column *out)
 			out[0] = {"#",           0.11f, true};
 			out[1] = {"DSL",         0.89f, true};
 			return 2;
+		case VIEW_DOCS:
+			out[0] = {"Documentation   (enter: edit   gx: open online   gf: open the file)", 1.0f, false};
+			return 1;
 		case VIEW_HELP:
 			out[0] = {"#",           0.08f, true};
 			out[1] = {"Help  (F1, :help <topic>)", 0.92f, true};
@@ -915,6 +940,8 @@ internal u32 view_rows(App *app, View *view, Row *out, u32 max)
 				out[count++] = Row{INSP_N_COLOR,     (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_TAG,       (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_NOTE,      (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_N_DOC,       (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_N_LINK,      (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_POS,       (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_COLLAPSED, (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_PINNED,    (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
@@ -939,10 +966,16 @@ internal u32 view_rows(App *app, View *view, Row *out, u32 max)
 				out[count++] = Row{INSP_E_DST_MULT, (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_E_TAG,      (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_E_COLOR,    (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_E_DOC,      (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
+				if(!diagram_edge_is_message(dia, app->active_edge)) out[count++] = Row{INSP_E_BENDS, (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
 			} else {
 				out[count++] = Row{INSP_TITLE,   0, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_ROUTING, 0, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_FOCUS,   0, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_DOC,     0, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_REPO,    0, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_REF,     0, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_ROOT,    0, ROW_INSP_FIELD, 0, 0, 0};
 			}
 		} break;
 
@@ -973,6 +1006,31 @@ internal u32 view_rows(App *app, View *view, Row *out, u32 max)
 			for(u64 i = 0; i < dsl.size; ++i) if(dsl.data[i] == '\n') ++lines;
 			for(u32 l = 0; l < lines && count < max; ++l) out[count++] = Row{l, 0, ROW_SOURCE_LINE, 0, 0, 0};
 			scratch_end(&sc);
+		} break;
+
+		case VIEW_DOCS: {
+			u32 kind; s32 index;
+			docs_target(app, &kind, &index);
+			out[count++] = Row{DOC_FIELD_TITLE, 0, ROW_DOC_FIELD, 0, 0, 0};
+			if(kind == DOC_TARGET_NODE) {
+				out[count++] = Row{DOC_FIELD_LINK, 0, ROW_DOC_FIELD, 0, 0, 0};
+				if(dia->nodes[index].link[0]) out[count++] = Row{DOC_FIELD_URL, 0, ROW_DOC_FIELD, 0, 0, 0};
+			}
+			if(kind == DOC_TARGET_DIAGRAM) out[count++] = Row{DOC_FIELD_REPO, 0, ROW_DOC_FIELD, 0, 0, 0};
+			out[count++] = Row{DOC_FIELD_HEADING, 0, ROW_DOC_FIELD, 0, 0, 0};
+			String8 doc = doc_target_text(app, kind, index);
+			if(!doc.size) {
+				out[count++] = Row{DOC_FIELD_EMPTY, 0, ROW_DOC_FIELD, 0, 0, 0};
+			} else {
+				// NOTE: wrapped to the panel: the table column is the whole width, mono-ish estimate
+				f32 width = view_panel_width(app, view) - 24.0f;
+				u32 cols  = (u32)Max(width / Max(UI_FONT * 0.56f, 4.0f), 16.0f);
+				ScratchArena sc = ScratchGet();
+				DocLines lines;
+				doc_wrap(sc.arena, (const char *)doc.data, (u32)doc.size, cols, &lines);
+				for(u32 l = 0; l < lines.count && count < max; ++l) out[count++] = Row{lines.start[l], lines.length[l], ROW_DOC_LINE, 0, 0, 0};
+				scratch_end(&sc);
+			}
 		} break;
 
 		case VIEW_HELP: {
@@ -1099,6 +1157,35 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 			out->text[1] = str8((char *)t->description);
 		} break;
 
+		case ROW_DOC_FIELD: {
+			u32 kind; s32 index;
+			docs_target(app, &kind, &index);
+			switch(row->a) {
+				case DOC_FIELD_TITLE:   out->text[0] = doc_target_name(app, arena, kind, index); out->bright = true; break;
+				case DOC_FIELD_LINK:    out->text[0] = dia->nodes[index].link[0] ? ui_format(arena, "link  %s", dia->nodes[index].link) : str8((char *)"link  -   (enter: set one, e.g. src/file.c:42)"); out->dim = !dia->nodes[index].link[0]; break;
+				case DOC_FIELD_URL: {
+					char url[1024];
+					if(diagram_link_url(dia, dia->nodes[index].link, url, sizeof(url))) out->text[0] = ui_format(arena, "  ->  %s", url);
+					else {
+						char path[1024]; u32 line = 0;
+						diagram_link_local(dia, dia->nodes[index].link, path, sizeof(path), &line);
+						out->text[0] = ui_format(arena, "  ->  %s%s", path, file_exists(path) ? "" : "   (missing)");
+					}
+					out->dim = true;
+				} break;
+				case DOC_FIELD_REPO:    out->text[0] = dia->repo[0] ? ui_format(arena, "repo  %s  @ %s", dia->repo, dia->repo_ref[0] ? dia->repo_ref : "HEAD") : str8((char *)"repo  -   (:repo detect, or :repo <url> [ref])"); out->dim = !dia->repo[0]; break;
+				case DOC_FIELD_HEADING: out->text[0] = str8((char *)"---- documentation ----"); out->dim = true; break;
+				case DOC_FIELD_EMPTY:   out->text[0] = str8((char *)"(nothing written yet: enter opens the editor)"); out->dim = true; break;
+			}
+		} break;
+
+		case ROW_DOC_LINE: {
+			u32 kind; s32 index;
+			docs_target(app, &kind, &index);
+			String8 doc = doc_target_text(app, kind, index);
+			if((u64)row->a + row->b <= doc.size) out->text[0] = ToString8Size(doc.data + row->a, row->b);
+		} break;
+
 		case ROW_HELP_LINE: {
 			out->text[0] = ui_format(arena, "%4u", row->a + 1);
 			out->text[1] = help_line(row->a);
@@ -1146,6 +1233,20 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 				case INSP_N_POS:       out->text[0] = str8("geometry");    out->text[1] = ui_format(arena, "%.0f, %.0f  (%.0fx%.0f)", dia->nodes[row->b].x, dia->nodes[row->b].y, dia->nodes[row->b].w, dia->nodes[row->b].h); break;
 				case INSP_N_COLLAPSED: out->text[0] = str8("collapsed");   out->text[1] = str8(dia->nodes[row->b].collapsed ? "yes" : "no"); out->text[2] = str8("h/l"); break;
 				case INSP_N_PINNED:    out->text[0] = str8("pinned");      out->text[1] = str8(dia->nodes[row->b].pinned ? "yes" : "no"); out->text[2] = str8("h/l"); break;
+				case INSP_N_LINK: {
+					DiagramNode *n = &dia->nodes[row->b];
+					out->text[0] = str8("source link");
+					out->text[1] = str8(n->link[0] ? n->link : "-");
+					out->text[2] = str8(n->link[0] ? "enter  gx gf" : "enter");
+				} break;
+				case INSP_N_DOC: {
+					String8 doc = diagram_doc(dia, dia->nodes[row->b].doc_off, dia->nodes[row->b].doc_len);
+					u64 first = 0;
+					while(first < doc.size && doc.data[first] != '\n') ++first;
+					out->text[0] = str8("documentation");
+					out->text[1] = doc.size ? ToString8Size(doc.data, first) : str8("-");
+					out->text[2] = doc.size ? ui_format(arena, "%llu chars", (unsigned long long)doc.size) : str8("enter");
+				} break;
 				case INSP_N_ADD_SECTION: out->text[0] = str8("+ add section"); out->text[1] = str8(""); out->text[2] = str8("enter / A"); out->bright = true; break;
 
 				case INSP_E_SRC:      out->text[0] = str8("source");        out->text[1] = str8(dia->nodes[dia->edges[row->b].src].name); break;
@@ -1158,6 +1259,33 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 				case INSP_E_SRC_MULT: out->text[0] = str8("src mult");      out->text[1] = str8(dia->edges[row->b].src_mult[0] ? dia->edges[row->b].src_mult : "-"); out->text[2] = str8("enter"); break;
 				case INSP_E_DST_MULT: out->text[0] = str8("dst mult");      out->text[1] = str8(dia->edges[row->b].dst_mult[0] ? dia->edges[row->b].dst_mult : "-"); out->text[2] = str8("enter"); break;
 				case INSP_E_TAG:      out->text[0] = str8("tag / layer");   out->text[1] = str8(dia->edges[row->b].tag[0] ? dia->edges[row->b].tag : "-"); out->text[2] = str8("enter"); break;
+				case INSP_E_DOC: {
+					String8 doc = diagram_doc(dia, dia->edges[row->b].doc_off, dia->edges[row->b].doc_len);
+					u64 first = 0;
+					while(first < doc.size && doc.data[first] != '\n') ++first;
+					out->text[0] = str8("documentation");
+					out->text[1] = doc.size ? ToString8Size(doc.data, first) : str8("-");
+					out->text[2] = str8("enter");
+				} break;
+				case INSP_E_BENDS:
+					out->text[0] = str8("bends");
+					out->text[1] = dia->edges[row->b].waypoint_count ? ui_format(arena, "%u", dia->edges[row->b].waypoint_count) : str8("none  (drag the dots on the edge)");
+					out->text[2] = str8(dia->edges[row->b].waypoint_count ? "enter: clear" : "");
+					break;
+				case INSP_DOC: {
+					out->text[0] = str8("documentation");
+					out->text[1] = dia->doc_len ? ui_format(arena, "%u chars", dia->doc_len) : str8("-");
+					out->text[2] = str8("enter");
+				} break;
+				case INSP_REPO: out->text[0] = str8("repo url");  out->text[1] = str8(dia->repo[0] ? dia->repo : "-"); out->text[2] = str8("enter / :repo detect"); break;
+				case INSP_REF:  out->text[0] = str8("repo ref");  out->text[1] = str8(dia->repo_ref[0] ? dia->repo_ref : "HEAD"); out->text[2] = str8("enter"); break;
+				case INSP_ROOT: {
+					char root[1024];
+					diagram_link_root(dia, root, sizeof(root));
+					out->text[0] = str8("links root");
+					out->text[1] = dia->repo_root[0] ? str8(dia->repo_root) : ui_format(arena, "auto: %s", root);
+					out->text[2] = str8("enter");
+				} break;
 				case INSP_E_COLOR: {
 					u32 c = dia->edges[row->b].color;
 					out->text[0] = str8("color");
@@ -1254,6 +1382,8 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 			if(app->overlay == UI_OVERLAY_SEARCH) mode = "SEARCH";
 			else if(app->overlay == UI_OVERLAY_COMMAND) mode = "CMD";
 			else if(app->overlay == UI_OVERLAY_EDIT) mode = "EDIT";
+			else if(app->overlay == UI_OVERLAY_DOC) mode = "DOC";
+			else if(app->png.state != PNG_IDLE) mode = "EXPORT";
 			else if(app->canvas_drag == CANVAS_DRAG_CONNECT) mode = "CONNECT";
 			else if(dia->focus_mode) mode = "FOCUS";
 
@@ -1323,11 +1453,31 @@ internal void start_edit(App *app, EditTargetKind kind, s32 index, const char *i
 internal void edit_accept(App *app)
 {
 	Diagram *dia = app->diagram;
-	char text[161];
+	char text[sizeof(app->input) + 1];
 	MemCpy(text, app->input, app->input_size);
 	text[app->input_size] = 0;
 
 	switch(app->edit_kind) {
+		case EDIT_NODE_LINK:
+			if(app->edit_index >= 0 && dia->nodes[app->edit_index].alive) {
+				diagram_push_undo(dia);
+				snprintf(dia->nodes[app->edit_index].link, sizeof(dia->nodes[app->edit_index].link), "%s", dsl_skip_ws(text));
+				dia->dirty = true;
+				++dia->version;
+			}
+			break;
+		case EDIT_DIAGRAM_REPO:
+			snprintf(dia->repo, sizeof(dia->repo), "%s", dsl_skip_ws(text));
+			dia->dirty = true;
+			break;
+		case EDIT_DIAGRAM_REF:
+			snprintf(dia->repo_ref, sizeof(dia->repo_ref), "%s", dsl_skip_ws(text));
+			dia->dirty = true;
+			break;
+		case EDIT_DIAGRAM_ROOT:
+			snprintf(dia->repo_root, sizeof(dia->repo_root), "%s", dsl_skip_ws(text));
+			dia->dirty = true;
+			break;
 		case EDIT_SETTING:
 			if(!settings_parse(&app->settings, settings_desc((u32)app->edit_index), text)) app_message(app, "invalid value: %s", text);
 			app_apply_settings(app);
@@ -1429,7 +1579,7 @@ internal void edit_accept(App *app)
 					m->visibility = *p;
 					p = dsl_skip_ws(p + 1);
 				}
-				char work[161];
+				char work[sizeof(app->input) + 1];
 				snprintf(work, sizeof(work), "%s", p);
 				m->badge[0] = 0;
 				m->type[0]  = 0;
@@ -1552,6 +1702,15 @@ internal void view_activate(App *app, View *view, Row *row)
 		case ROW_VIEW_TYPE:
 			layout_open(&app->layout, (ViewKind)row->a, row->b);
 			break;
+		case ROW_DOC_FIELD:
+		case ROW_DOC_LINE: {
+			u32 kind; s32 index;
+			docs_target(app, &kind, &index);
+			if(row->kind == ROW_DOC_FIELD && row->a == DOC_FIELD_LINK) start_edit(app, EDIT_NODE_LINK, index, dia->nodes[index].link);
+			else if(row->kind == ROW_DOC_FIELD && row->a == DOC_FIELD_URL) app_open_link(app, index, true);
+			else if(row->kind == ROW_DOC_FIELD && row->a == DOC_FIELD_REPO) start_edit(app, EDIT_DIAGRAM_REPO, 0, dia->repo);
+			else doc_edit_open(app, (DocTargetKind)kind, index);
+		} break;
 		case ROW_SECTION:
 			if(view->kind == VIEW_INSPECTOR) {
 				start_edit(app, EDIT_SECTION_TITLE, (s32)row->a, dia->sections[row->a].title);
@@ -1585,6 +1744,21 @@ internal void view_activate(App *app, View *view, Row *row)
 					if(s >= 0) start_edit(app, EDIT_SECTION_TITLE, s, "fields");
 				} break;
 				case INSP_E_LABEL:     start_edit(app, EDIT_EDGE_LABEL, (s32)row->b, dia->edges[row->b].label); break;
+				case INSP_N_LINK:      start_edit(app, EDIT_NODE_LINK, (s32)row->b, dia->nodes[row->b].link); break;
+				case INSP_N_DOC:       doc_edit_open(app, DOC_TARGET_NODE, (s32)row->b); break;
+				case INSP_E_DOC:       doc_edit_open(app, DOC_TARGET_EDGE, (s32)row->b); break;
+				case INSP_DOC:         doc_edit_open(app, DOC_TARGET_DIAGRAM, -1); break;
+				case INSP_REPO:        start_edit(app, EDIT_DIAGRAM_REPO, 0, dia->repo); break;
+				case INSP_REF:         start_edit(app, EDIT_DIAGRAM_REF, 0, dia->repo_ref); break;
+				case INSP_ROOT:        start_edit(app, EDIT_DIAGRAM_ROOT, 0, dia->repo_root); break;
+				case INSP_E_BENDS:
+					if(dia->edges[row->b].waypoint_count) {
+						diagram_push_undo(dia);
+						dia->edges[row->b].waypoint_count = 0;
+						++dia->version;
+						app_message(app, "bends cleared");
+					}
+					break;
 				case INSP_E_SRC_MULT:  start_edit(app, EDIT_EDGE_SRC_MULT, (s32)row->b, dia->edges[row->b].src_mult); break;
 				case INSP_E_DST_MULT:  start_edit(app, EDIT_EDGE_DST_MULT, (s32)row->b, dia->edges[row->b].dst_mult); break;
 				case INSP_E_TAG:       start_edit(app, EDIT_EDGE_TAG, (s32)row->b, dia->edges[row->b].tag); break;
@@ -2493,7 +2667,10 @@ internal void search_update(App *app)
 		if(!n->alive) continue;
 		if(str8_contains_nocase(str8(n->name), app->input, app->input_size) ||
 		   str8_contains_nocase(str8(n->tag), app->input, app->input_size) ||
-		   str8_contains_nocase(str8(n->stereotype), app->input, app->input_size)) {
+		   str8_contains_nocase(str8(n->stereotype), app->input, app->input_size) ||
+		   str8_contains_nocase(str8(n->link), app->input, app->input_size) ||
+		   str8_contains_nocase(str8(n->note), app->input, app->input_size) ||
+		   str8_contains_nocase(diagram_doc(dia, n->doc_off, n->doc_len), app->input, app->input_size)) {
 			app->results[app->result_count++] = SearchResult{0, (s32)i, -1};
 		}
 	}
@@ -2508,7 +2685,8 @@ internal void search_update(App *app)
 	for(u32 i = 0; i < dia->edge_count && app->result_count < UI_MAX_RESULTS; ++i) {
 		DiagramEdge *e = &dia->edges[i];
 		if(!e->alive) continue;
-		if(e->label[0] && str8_contains_nocase(str8(e->label), app->input, app->input_size)) {
+		if((e->label[0] && str8_contains_nocase(str8(e->label), app->input, app->input_size)) ||
+		   (e->doc_len && str8_contains_nocase(diagram_doc(dia, e->doc_off, e->doc_len), app->input, app->input_size))) {
 			app->results[app->result_count++] = SearchResult{1, (s32)i, -1};
 		}
 	}
@@ -2551,11 +2729,22 @@ global_variable const CommandDesc ui_commands[] = {
 	{"layout",  "<layered|lr|force|grid>","auto-layout the diagram",                      1},
 	{"route",   "<ortho|straight|bezier>","set default edge routing",                     1},
 	{"align",   "<left|right|top|bot|cx|cy|dh|dv>", "align or distribute selected nodes", 1},
-	{"tpl",     "<arch|ecs|microservices|compiler|uml|stress>", "load showcase template", 1},
+	{"tpl",     "<arch|ecs|microservices|compiler|uml|sequence|stress>", "load showcase template", 1},
 	{"scan",    "<file_or_dir>",          "scan C/C++ headers into a live diagram",       1},
 	{"save",    "<path.dit|.dit.txt>",    "save diagram (binary or readable DSL)",        1},
-	{"open",    "<path.dit|.dit.txt>",    "load diagram file",                            1},
-	{"export",  "<path.svg>",             "export crisp themed vector SVG",               1},
+	{"open",    "<file>",                 "open .dit / .dit.txt / .mmd / .puml (or scan a folder)", 1},
+	{"import",  "<file>",                 "merge a .dit.txt / .mmd / .puml into this diagram", 1},
+	{"export",  "<file> [opt]",           ".svg .png [scale] .mmd [class|flowchart|sequence] .md .puml .dit.txt", 1},
+	{"doc",     "",                       "edit the documentation of the selection (or the diagram)", 0},
+	{"link",    "<path:line|url>",        "set the selected node's source link (empty clears)", 0},
+	{"browse",  "",                       "open the selected node's link online (gx)",    0},
+	{"src",     "",                       "open the selected node's file in the editor (gf)", 0},
+	{"repo",    "<url [ref]|detect|clear>", "where links open online (github / gitlab / ...)", 0},
+	{"root",    "<path>",                 "local checkout the links are relative to",     0},
+	{"copy",    "",                       "copy the selection (yy, Ctrl+C)",              0},
+	{"paste",   "",                       "paste at the view centre (p, Ctrl+V)",         0},
+	{"straighten", "",                    "remove the bends of the selected edges",       0},
+	{"seq",     "",                       "re-space the sequence diagram (lifelines and messages)", 0},
 	{"focus",   "",                       "toggle focus mode (dim outside neighborhood)", 0},
 	{"fit",     "",                       "fit diagram in canvas",                        0},
 	{"clear",   "",                       "clear the diagram",                            0},
@@ -2640,9 +2829,9 @@ internal u32 command_completions(App *app, Arena *arena, CompletionList *out)
 			if(completion_match(t->name, arg, alen)) out->items[out->count++] = Completion{str8((char *)t->name), str8((char *)t->description), arg_from, 0};
 		}
 	} else if(sp == 6 && !strncasecmp(in, "layout", 6)) {
-		const char *modes[] = {"layered", "lr", "force", "grid"};
-		const char *desc[]  = {"hierarchical top-down (Sugiyama)", "hierarchical left-to-right", "spring force-directed", "compact grid"};
-		for(u32 i = 0; i < 4; ++i) if(completion_match(modes[i], arg, alen)) out->items[out->count++] = Completion{str8((char *)modes[i]), str8((char *)desc[i]), arg_from, 0};
+		const char *modes[] = {"layered", "lr", "force", "grid", "sequence"};
+		const char *desc[]  = {"hierarchical top-down (Sugiyama)", "hierarchical left-to-right", "spring force-directed", "compact grid", "lifelines in a row, messages re-spaced"};
+		for(u32 i = 0; i < 5; ++i) if(completion_match(modes[i], arg, alen)) out->items[out->count++] = Completion{str8((char *)modes[i]), str8((char *)desc[i]), arg_from, 0};
 	} else if(sp == 5 && !strncasecmp(in, "route", 5)) {
 		const char *modes[] = {"orthogonal", "straight", "bezier"};
 		for(u32 i = 0; i < 3; ++i) if(completion_match(modes[i], arg, alen)) out->items[out->count++] = Completion{str8((char *)modes[i]), str8("edge routing"), arg_from, 0};
@@ -2718,7 +2907,7 @@ internal void app_handle_drops(App *app, PlatformInput *input)
 internal void command_run(App *app)
 {
 	Diagram *dia = app->diagram;
-	char text[161];
+	char text[sizeof(app->input) + 1];
 	MemCpy(text, app->input, app->input_size);
 	text[app->input_size] = 0;
 	char *arg = strchr(text, ' ');
@@ -2747,6 +2936,7 @@ internal void command_run(App *app)
 		else if(!strcasecmp(arg, "lr")) diagram_layout_layered(dia, true);
 		else if(!strcasecmp(arg, "force")) diagram_layout_force(dia, 60);
 		else if(!strcasecmp(arg, "grid")) diagram_layout_grid(dia);
+		else if(!strncasecmp(arg, "seq", 3)) diagram_layout_lifelines_beside(dia);
 		for(u32 i = 0; i < UI_MAX_VIEWS; ++i) if(app->layout.views[i].kind == VIEW_CANVAS) app->layout.views[i].cam_fit_pending = true;
 		app_message(app, "layout complete in %.2f ms", dia->layout_ms);
 	} else if(!strcmp(text, "route") && arg) {
@@ -2820,8 +3010,109 @@ internal void command_run(App *app)
 	} else if(!strcmp(text, "open") && arg) {
 		app_open_file(app, arg);
 	} else if(!strcmp(text, "export") && arg) {
-		if(diagram_export_svg(dia, arg, app->settings.colors)) app_message(app, "exported SVG -> %s", arg);
-		else app_message(app, "failed to export %s", arg);
+		// :export <file> [option]: png takes a scale, mermaid a style
+		char path[512], option[32] = {};
+		const char *rest = dsl_read_quoted(arg, path, sizeof(path));
+		dsl_read_quoted(rest, option, sizeof(option));
+		if(path_has_extension(path, ".png")) {
+			png_export_begin(app, path, option[0] ? (f32)atof(option) : 2.0f);
+		} else {
+			char message[256];
+			diagram_export_by_extension(dia, path, option, app->settings.colors, message, sizeof(message));
+			app_message(app, "%s", message);
+		}
+	} else if(!strcmp(text, "import") && arg) {
+		ScratchArena sc = ScratchGet();
+		String8 file = FileLoad(sc.arena, str8(arg));
+		if(!file.size) app_message(app, "could not read %s", arg);
+		else {
+			// NOTE: through the clipboard path: same format detection, layout and placement
+			free(app->clip);
+			app->clip      = (char *)malloc(file.size + 1);
+			app->clip_size = app->clip ? file.size : 0;
+			if(app->clip) { MemCpy(app->clip, file.data, file.size); app->clip[file.size] = 0; }
+			u64 keep = app->clip_system_hash;
+			app->clip_system_hash = 0;
+			PlatformWindow *window = app->window;
+			app->window = NULL; // read the register, not the system clipboard
+			View *cv = find_canvas_view(app);
+			app_paste(app, true, cv ? cv->cam_x : 0.0f, cv ? cv->cam_y : 0.0f);
+			app->window = window;
+			app->clip_system_hash = keep;
+		}
+		scratch_end(&sc);
+	} else if(!strcmp(text, "doc")) {
+		if(app->active_node >= 0 && dia->nodes[app->active_node].alive) doc_edit_open(app, DOC_TARGET_NODE, app->active_node);
+		else if(app->active_edge >= 0 && dia->edges[app->active_edge].alive) doc_edit_open(app, DOC_TARGET_EDGE, app->active_edge);
+		else doc_edit_open(app, DOC_TARGET_DIAGRAM, -1);
+	} else if(!strcmp(text, "link")) {
+		if(app->active_node < 0 || !dia->nodes[app->active_node].alive) app_message(app, "select a node first");
+		else {
+			diagram_push_undo(dia);
+			snprintf(dia->nodes[app->active_node].link, sizeof(dia->nodes[app->active_node].link), "%s", arg ? arg : "");
+			dia->dirty = true;
+			++dia->version;
+			app_message(app, arg && arg[0] ? "link: %s" : "link cleared", arg ? arg : "");
+		}
+	} else if(!strcmp(text, "browse")) {
+		app_open_link(app, app->active_node, true);
+	} else if(!strcmp(text, "src")) {
+		app_open_link(app, app->active_node, false);
+	} else if(!strcmp(text, "repo")) {
+		if(!arg || !arg[0]) {
+			char root[1024];
+			diagram_link_root(dia, root, sizeof(root));
+			app_message(app, "repo: %s @ %s, links from %s", dia->repo[0] ? dia->repo : "(none)", dia->repo_ref[0] ? dia->repo_ref : "HEAD", root);
+		} else if(!strcmp(arg, "clear")) {
+			dia->repo[0] = dia->repo_ref[0] = 0;
+			dia->dirty = true;
+			app_message(app, "repo cleared");
+		} else if(!strcmp(arg, "detect")) {
+			char base[1024], top[1024];
+			diagram_link_root(dia, base, sizeof(base));
+			dia->repo[0] = dia->repo_ref[0] = 0;
+			if(diagram_detect_repo(dia, base, top, sizeof(top))) app_message(app, "repo: %s @ %s (from %s/.git)", dia->repo[0] ? dia->repo : "(no remote)", dia->repo_ref[0] ? dia->repo_ref : "HEAD", top);
+			else app_message(app, "no git checkout around %s", base);
+			dia->dirty = true;
+		} else {
+			char url[256] = {}, ref[64] = {};
+			const char *rest = dsl_read_quoted(arg, url, sizeof(url));
+			dsl_read_quoted(rest, ref, sizeof(ref));
+			snprintf(dia->repo, sizeof(dia->repo), "%s", url);
+			if(ref[0]) snprintf(dia->repo_ref, sizeof(dia->repo_ref), "%s", ref);
+			dia->dirty = true;
+			app_message(app, "repo: %s @ %s", dia->repo, dia->repo_ref[0] ? dia->repo_ref : "HEAD");
+		}
+	} else if(!strcmp(text, "root")) {
+		snprintf(dia->repo_root, sizeof(dia->repo_root), "%s", arg ? arg : "");
+		dia->dirty = true;
+		char root[1024];
+		diagram_link_root(dia, root, sizeof(root));
+		app_message(app, "links resolve from %s", root);
+	} else if(!strcmp(text, "copy")) {
+		u32 n = app_copy_selection(app, true);
+		app_message(app, n ? "copied %u node(s)" : "nothing selected", n);
+	} else if(!strcmp(text, "paste")) {
+		View *cv = find_canvas_view(app);
+		app_paste(app, true, cv ? cv->cam_x : 0.0f, cv ? cv->cam_y : 0.0f);
+	} else if(!strcmp(text, "straighten")) {
+		diagram_push_undo(dia);
+		u32 n = 0;
+		for(u32 i = 0; i < dia->edge_count; ++i) {
+			DiagramEdge *e = &dia->edges[i];
+			if(!e->alive || !e->waypoint_count) continue;
+			if(e->selected || (s32)i == app->active_edge || dia->nodes[e->src].selected || dia->nodes[e->dst].selected) { e->waypoint_count = 0; ++n; }
+		}
+		++dia->version;
+		app_message(app, "straightened %u edge(s)", n);
+	} else if(!strcmp(text, "seq")) {
+		diagram_push_undo(dia);
+		f32 x0 = 1e9f, y0 = 1e9f;
+		for(u32 i = 0; i < dia->node_count; ++i) {
+			if(dia->nodes[i].alive && node_kind_is_lifeline(dia->nodes[i].kind)) { x0 = Min(x0, dia->nodes[i].x); y0 = Min(y0, dia->nodes[i].y); }
+		}
+		if(x0 > 1e8f) app_message(app, "no lifelines (add one: :add lifeline Client)");
+		else { diagram_layout_sequence(dia, x0, y0); app_message(app, "sequence re-spaced"); }
 	} else if(!strcmp(text, "focus")) {
 		dia->focus_mode = !dia->focus_mode;
 		app_message(app, "focus mode: %s", dia->focus_mode ? "on" : "off");
@@ -2846,6 +3137,7 @@ internal void command_run(App *app)
 internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 {
 	if(app->overlay == UI_OVERLAY_NONE) return;
+	if(app->overlay == UI_OVERLAY_DOC) { doc_edit_draw(app, input, window); return; }
 	if(app->overlay == UI_OVERLAY_EDIT && app->edit_inline && app->edit_drawn) return;
 	DrawList    *d       = &app->draw;
 	FontSystem  *fonts   = &app->fonts;
@@ -2933,6 +3225,7 @@ internal View *focused_view(App *app)
 
 internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 {
+	if(app->overlay == UI_OVERLAY_DOC) { doc_edit_keys(app, input); return; }
 	for(u32 index = 0; index < input->key_count; ++index) {
 		PlatformKeyEvent *event = &input->keys[index];
 		u32 sym  = event->keysym;
@@ -2958,6 +3251,19 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 			}
 		}
 		if(ctrl && sym == XKB_KEY_u) app->input_size = 0;
+		if(ctrl && sym == XKB_KEY_v && app->window) {
+			// NOTE: one line fields: newlines become spaces
+			ScratchArena sc = ScratchGet();
+			String8 paste = PlatformClipboardGet(app->window, sc.arena);
+			for(u64 i = 0; i < paste.size && app->input_size + 1 < sizeof(app->input); ++i) {
+				char c = (char)paste.data[i];
+				if(c == '\r') continue;
+				app->input[app->input_size++] = (c == '\n' || c == '\t') ? ' ' : c;
+			}
+			scratch_end(&sc);
+			if(app->overlay == UI_OVERLAY_SEARCH) search_update(app);
+			continue;
+		}
 		if(ctrl && sym == XKB_KEY_w) {
 			while(app->input_size > 0 && app->input[app->input_size - 1] == ' ') --app->input_size;
 			while(app->input_size > 0 && app->input[app->input_size - 1] != ' ') --app->input_size;
@@ -2980,7 +3286,7 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 		if(move && app->result_count) app->result_cursor = (app->result_cursor + move + (s32)app->result_count) % (s32)app->result_count;
 	}
 
-	if(!app->overlay_opened && input->text_size > 0) {
+	if(!app->overlay_opened && input->text_size > 0 && !(input->mods & PLATFORM_MOD_CTRL)) {
 		u32 take = Min((u32)sizeof(app->input) - 1 - app->input_size, input->text_size);
 		MemCpy(app->input + app->input_size, input->text, take);
 		app->input_size += take;
@@ -3064,6 +3370,8 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 			Layout *layout = &app->layout;
 			if(pending == 'g') {
 				if(sym == XKB_KEY_g && view && view->kind != VIEW_CANVAS) view->cursor = 0;
+				if(sym == XKB_KEY_x) app_open_link(app, app->active_node, true);
+				if(sym == XKB_KEY_f) app_open_link(app, app->active_node, false);
 				if(sym == XKB_KEY_t || sym == XKB_KEY_T) {
 					Panel *p = &layout->panels[layout->focused];
 					if(p->tab_count) p->active_tab = (p->active_tab + (sym == XKB_KEY_t ? 1 : p->tab_count - 1)) % p->tab_count;
@@ -3078,19 +3386,13 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 					diagram_delete_section(dia, (s32)row->a);
 					app_message(app, "deleted section");
 				} else {
+					app_copy_selection(app, false); // like vim: dd yanks, p puts it back
 					delete_selected(app);
 				}
 			} else if(pending == 'y' && sym == XKB_KEY_y) {
-				if(app->active_node >= 0 && dia->nodes[app->active_node].alive) {
-					diagram_push_undo(dia);
-					s32 cp = diagram_duplicate_node(dia, app->active_node, 36.0f, 36.0f);
-					if(cp >= 0) {
-						diagram_clear_selection(dia);
-						dia->nodes[cp].selected = true;
-						app->active_node        = cp;
-						app_message(app, "duplicated %s", dia->nodes[cp].name);
-					}
-				}
+				u32 copied = app_copy_selection(app, true);
+				if(copied) app_message(app, "copied %u node(s)  (p pastes at the mouse, P in place)", copied);
+				else app_message(app, "nothing selected to copy");
 			} else if(pending == 'w') {
 				switch(sym) {
 					case XKB_KEY_h: case XKB_KEY_Left:  layout_focus_direction(layout, -1, 0); break;
@@ -3144,6 +3446,17 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 				case XKB_KEY_Tab:                   layout_cycle_views(&app->layout, 1); break;
 				case XKB_KEY_ISO_Left_Tab:          layout_cycle_views(&app->layout, -1); break;
 				case XKB_KEY_z: if(diagram_undo(dia)) app_message(app, "undo"); break;
+				case XKB_KEY_c: case XKB_KEY_x: {
+					if(view && view->kind != VIEW_CANVAS && view->kind != VIEW_OUTLINE) break;
+					u32 copied = app_copy_selection(app, true);
+					if(copied && sym == XKB_KEY_x) delete_selected(app);
+					app_message(app, copied ? (sym == XKB_KEY_x ? "cut %u node(s)" : "copied %u node(s)") : "nothing selected", copied);
+				} break;
+				case XKB_KEY_v: {
+					View *cv = (view && view->kind == VIEW_CANVAS) ? view : find_canvas_view(app);
+					b32 mouse = view && view->kind == VIEW_CANVAS;
+					app_paste(app, true, mouse ? app->canvas_last_wx : (cv ? cv->cam_x : 0.0f), mouse ? app->canvas_last_wy : (cv ? cv->cam_y : 0.0f));
+				} break;
 				case XKB_KEY_r: if(diagram_redo(dia)) app_message(app, "redo"); break;
 				case XKB_KEY_d: if(view && view->kind != VIEW_CANVAS) view->cursor = Clamp(cursor + (s32)n * page / 2, 0, Max((s32)count - 1, 0)); break;
 				case XKB_KEY_u: if(view && view->kind != VIEW_CANVAS) view->cursor = Clamp(cursor - (s32)n * page / 2, 0, Max((s32)count - 1, 0)); break;
@@ -3274,6 +3587,24 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 					break;
 				case XKB_KEY_d: app->pending = 'd'; continue;
 				case XKB_KEY_y: app->pending = 'y'; continue;
+				case XKB_KEY_p: app_paste(app, true, app->canvas_last_wx, app->canvas_last_wy); break;
+				case XKB_KEY_P: app_paste(app, false, 0.0f, 0.0f); break;
+				case XKB_KEY_x: {
+					u32 copied = app_copy_selection(app, false);
+					if(copied) { delete_selected(app); app_message(app, "cut %u node(s)  (p pastes)", copied); }
+				} break;
+				case XKB_KEY_D:
+					if(app->active_node >= 0 && dia->nodes[app->active_node].alive) {
+						diagram_push_undo(dia);
+						s32 cp = diagram_duplicate_node(dia, app->active_node, 36.0f, 36.0f);
+						if(cp >= 0) {
+							diagram_clear_selection(dia);
+							dia->nodes[cp].selected = true;
+							app->active_node        = cp;
+							app_message(app, "duplicated %s", dia->nodes[cp].name);
+						}
+					}
+					break;
 				case XKB_KEY_Tab: {
 					if(dia->live_nodes > 0) {
 						s32 start = (app->active_node >= 0) ? app->active_node : -1;
@@ -3396,6 +3727,12 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 	input.mouse_y /= zoom;
 
 	if(!layout_valid(&app->layout)) ui_layout_default(&app->layout);
+
+	// NOTE: a png export takes over the window: one diagram tile per frame, no ui
+	if(app->png.state == PNG_TILES) {
+		png_export_frame(app);
+		return;
+	}
 
 	app_handle_drops(app, &input);
 

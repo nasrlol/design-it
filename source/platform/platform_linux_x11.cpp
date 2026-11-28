@@ -213,6 +213,7 @@ internal void x11_handle_event(X11State *state, XEvent *event)
 	switch(event->type) {
 		case KeyPress: {
 			input->changed = true;
+			state->last_time = event->xkey.time;
 			x11_handle_key(state, &event->xkey);
 		} break;
 		case KeyRelease: {
@@ -308,7 +309,34 @@ internal void x11_handle_event(X11State *state, XEvent *event)
 			}
 		} break;
 		case SelectionNotify: {
-			x11_xdnd_selection(state, &event->xselection);
+			if(event->xselection.selection != state->clipboard) x11_xdnd_selection(state, &event->xselection);
+		} break;
+		case SelectionRequest: {
+			// NOTE: someone pastes what we copied
+			XSelectionRequestEvent *req = &event->xselectionrequest;
+			XSelectionEvent reply = {};
+			reply.type      = SelectionNotify;
+			reply.display   = req->display;
+			reply.requestor = req->requestor;
+			reply.selection = req->selection;
+			reply.target    = req->target;
+			reply.time      = req->time;
+			reply.property  = None;
+			Atom property   = req->property ? req->property : req->target;
+			if(req->selection == state->clipboard && state->clip_owned && state->clip_data) {
+				if(req->target == state->targets) {
+					Atom offered[] = {state->targets, state->utf8_string, state->text_plain_utf8, XA_STRING};
+					XChangeProperty(state->display, req->requestor, property, XA_ATOM, 32, PropModeReplace, (unsigned char *)offered, ArrayCount(offered));
+					reply.property = property;
+				} else if(req->target == state->utf8_string || req->target == XA_STRING || req->target == state->text_plain_utf8) {
+					XChangeProperty(state->display, req->requestor, property, req->target, 8, PropModeReplace, (unsigned char *)state->clip_data, (int)state->clip_size);
+					reply.property = property;
+				}
+			}
+			XSendEvent(state->display, req->requestor, False, 0, (XEvent *)&reply);
+		} break;
+		case SelectionClear: {
+			if(event->xselectionclear.selection == state->clipboard) state->clip_owned = false;
 		} break;
 	}
 }
@@ -358,6 +386,11 @@ internal b32 x11_window_open(PlatformWindow *window, WindowParams params)
 	X11_ATOM(xdnd_type_list, "XdndTypeList")
 	X11_ATOM(xdnd_action_copy, "XdndActionCopy")
 	X11_ATOM(uri_list, "text/uri-list")
+	X11_ATOM(clipboard, "CLIPBOARD")
+	X11_ATOM(targets, "TARGETS")
+	X11_ATOM(clip_property, "DESIGN_IT_CLIP")
+	X11_ATOM(text_plain_utf8, "text/plain;charset=utf-8")
+	X11_ATOM(incr, "INCR")
 #undef X11_ATOM
 
 	u32 physical_width  = state->width * state->scale;
@@ -468,6 +501,11 @@ internal b32 x11_window_pump(PlatformWindow *window, PlatformInput *input, s64 t
 {
 	if(ready_mask) *ready_mask = 0;
 	X11State *state = &window->x11;
+	if(state->clip_pending) {
+		state->clip_pending = false;
+		XSetSelectionOwner(state->display, state->clipboard, state->window, state->last_time ? state->last_time : CurrentTime);
+		state->clip_owned = XGetSelectionOwner(state->display, state->clipboard) == state->window;
+	}
 	XFlush(state->display);
 
 	if(XPending(state->display) == 0) {
@@ -553,4 +591,63 @@ internal void x11_window_close(PlatformWindow *window)
 	if(state->window) XDestroyWindow(state->display, state->window);
 	XCloseDisplay(state->display);
 	state->display = NULL;
+}
+
+//- clipboard api
+
+internal void x11_clipboard_set(PlatformWindow *window, const char *data, u64 size)
+{
+	X11State *state = &window->x11;
+	free(state->clip_data);
+	state->clip_data = (char *)malloc(size + 1);
+	if(!state->clip_data) { state->clip_size = 0; return; }
+	MemCpy(state->clip_data, data, size);
+	state->clip_data[size] = 0;
+	state->clip_size    = size;
+	state->clip_pending = true;
+}
+
+internal String8 x11_clipboard_get(PlatformWindow *window, Arena *arena)
+{
+	X11State *state = &window->x11;
+	if((state->clip_owned || state->clip_pending) && state->clip_data) {
+		u8 *copy = PushArray(arena, u8, state->clip_size + 1);
+		MemCpy(copy, state->clip_data, state->clip_size);
+		copy[state->clip_size] = 0;
+		return ToString8Size(copy, state->clip_size);
+	}
+	if(XGetSelectionOwner(state->display, state->clipboard) == None) return str8_zero();
+	XDeleteProperty(state->display, state->window, state->clip_property);
+	XConvertSelection(state->display, state->clipboard, state->utf8_string, state->clip_property, state->window, state->last_time ? state->last_time : CurrentTime);
+	XFlush(state->display);
+	// NOTE: wait for our SelectionNotify only, every other event stays queued for the pump
+	XEvent event;
+	b32    got  = false;
+	u64    deadline = time_now_ns() + 500000000ull;
+	while(time_now_ns() < deadline) {
+		if(XCheckTypedWindowEvent(state->display, state->window, SelectionNotify, &event)) {
+			if(event.xselection.selection == state->clipboard) { got = true; break; }
+			x11_xdnd_selection(state, &event.xselection);
+			continue;
+		}
+		struct pollfd pfd = {ConnectionNumber(state->display), POLLIN, 0};
+		poll(&pfd, 1, 10);
+	}
+	if(!got || event.xselection.property == None) return str8_zero();
+	Atom          type;
+	int           format;
+	unsigned long count, after;
+	unsigned char *data = NULL;
+	String8 result = str8_zero();
+	if(XGetWindowProperty(state->display, state->window, state->clip_property, 0, MiB(4) / 4, True, AnyPropertyType, &type, &format, &count, &after, &data) == Success && data) {
+		// NOTE: INCR (very large selections) isn't handled, that's megabytes of diagram text
+		if(type != state->incr && format == 8) {
+			u8 *out = PushArray(arena, u8, count + 1);
+			MemCpy(out, data, count);
+			out[count] = 0;
+			result = ToString8Size(out, count);
+		}
+		XFree(data);
+	}
+	return result;
 }

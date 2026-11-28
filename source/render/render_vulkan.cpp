@@ -833,10 +833,20 @@ internal b32 vk_render(VulkanRenderer *renderer, DrawList *list, FontSystem *fon
 
 	vkCmdEndRendering(cmd);
 
-	b32 capture = renderer->capture_path && !renderer->captured && renderer->can_capture;
+	b32 capture = ((renderer->capture_path && !renderer->captured) || renderer->capture_request) && renderer->can_capture;
+	u64 capture_size = (u64)renderer->extent.width * renderer->extent.height * 4;
+	if(capture && renderer->readback && renderer->readback_size < capture_size) {
+		// NOTE: the window grew since the last capture
+		vkDeviceWaitIdle(renderer->device);
+		vkDestroyBuffer(renderer->device, renderer->readback, NULL);
+		vkFreeMemory(renderer->device, renderer->readback_memory, NULL);
+		renderer->readback        = VK_NULL_HANDLE;
+		renderer->readback_memory = VK_NULL_HANDLE;
+		renderer->readback_mapped = NULL;
+	}
 	if(capture && !renderer->readback) {
-		u64 size = (u64)renderer->extent.width * renderer->extent.height * 4;
-		capture  = vk_create_buffer(renderer, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &renderer->readback, &renderer->readback_memory, &renderer->readback_mapped);
+		capture = vk_create_buffer(renderer, capture_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &renderer->readback, &renderer->readback_memory, &renderer->readback_mapped);
+		renderer->readback_size = capture ? capture_size : 0;
 	}
 	VkImageLayout present_from = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	if(capture) {
@@ -894,7 +904,15 @@ internal b32 vk_render(VulkanRenderer *renderer, DrawList *list, FontSystem *fon
 
 	if(capture) {
 		vkQueueWaitIdle(renderer->queue);
-		vk_write_capture(renderer);
+		if(renderer->capture_request) {
+			renderer->capture_request = false;
+			renderer->capture_ready   = true;
+			renderer->capture_bgra    = (renderer->format == VK_FORMAT_B8G8R8A8_UNORM || renderer->format == VK_FORMAT_B8G8R8A8_SRGB);
+			renderer->capture_width   = renderer->extent.width;
+			renderer->capture_height  = renderer->extent.height;
+		} else {
+			vk_write_capture(renderer);
+		}
 	}
 
 	renderer->frame_index = (renderer->frame_index + 1) % VK_FRAMES_IN_FLIGHT;

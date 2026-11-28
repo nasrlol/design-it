@@ -55,6 +55,10 @@ internal void app_parse_args(AppArgs *args, int argc, char **argv)
 			snprintf(args->scan_path, sizeof(args->scan_path), "%s", value);
 		} else if(arg_value(arg, "--export-svg", &value) && value) {
 			snprintf(args->export_svg, sizeof(args->export_svg), "%s", value);
+		} else if(arg_value(arg, "--export-style", &value) && value) {
+			snprintf(args->export_arg, sizeof(args->export_arg), "%s", value);
+		} else if(arg_value(arg, "--export", &value) && value) {
+			snprintf(args->export_any, sizeof(args->export_any), "%s", value);
 		} else if(arg_value(arg, "--set", &value) && value) {
 			if(args->set_count < ArrayCount(args->sets)) args->sets[args->set_count++] = (char *)value;
 		} else if(arg_value(arg, "--manual", &value)) {
@@ -67,6 +71,9 @@ internal void app_parse_args(AppArgs *args, int argc, char **argv)
 			       "  --template=<name>    arch | ecs | microservices | compiler | uml | stress\n"
 			       "  --scan=<path>        scan C/C++ headers into a live interactive UML diagram\n"
 			       "  --export-svg=<out>   export diagram to themed vector SVG and exit\n"
+			       "  --export=<out>       export by extension and exit: .svg .mmd .puml .dit.txt .dit\n"
+			       "                       (.png renders in a window: it needs a display)\n"
+			       "  --export-style=<s>   mermaid: class | flowchart | sequence, png: scale (2 = 2x)\n"
 			       "  --layer              open as an overlay window (no frame, always on top)\n"
 			       "  --anchor=<edge>      overlay anchor (implies --layer)\n"
 			       "  --open=<view>        focus or open a view at startup (canvas, outline, inspector, frame, ...)\n"
@@ -595,6 +602,8 @@ internal int app_run(App *app)
 	app->canvas_drag_node   = -1;
 	app->canvas_hover_node  = -1;
 	app->canvas_hover_edge  = -1;
+	app->canvas_hover_marker = -1;
+	app->canvas_drag_edge   = -1;
 
 	settings_default(&app->settings);
 	ui_layout_default(&app->layout);
@@ -668,6 +677,8 @@ internal int app_run(App *app)
 	ui_code_init(app, &ui_code);
 #endif
 	app_host_ui_code = &ui_code;
+	// NOTE: --export=x.png: draw the tiles, write the file, quit
+	b32 png_cli = app->args.export_any[0] && path_has_extension(app->args.export_any, ".png");
 	if(!app->message[0]) app_message(app, "F1: help  ·  drop a .dit file onto the window to open it");
 	PlatformWindowSetRefresh(app->window, app_live_refresh, app);
 
@@ -689,6 +700,12 @@ internal int app_run(App *app)
 
 	while(!app->quit) {
 		++frame_count;
+		if(png_cli && frame_count == 4) {
+			png_export_begin(app, app->args.export_any, app->args.export_arg[0] ? (f32)atof(app->args.export_arg) : 2.0f);
+			app->png.quit_after = true;
+			if(app->png.state == PNG_IDLE) { printf("%s\n", app->message); break; }
+		}
+		if(png_cli) redraw = true;
 		const char *shot_frame = getenv("DESIGN_IT_SHOT_FRAME");
 		if(app->args.screenshot[0] && frame_count == (shot_frame ? (u32)atoi(shot_frame) : 18u)) {
 			app->renderer.capture_path = app->args.screenshot;
@@ -772,6 +789,7 @@ internal int app_run(App *app)
 				PlatformWindowCancelFrame(app->window);
 				redraw = true;
 			}
+			png_export_collect(app);
 			u64 frame_end = time_now_ns();
 			f32 ms        = (f32)((f64)(frame_end - frame_start) / 1e6);
 			app->frame_ms = (app->frame_ms == 0) ? ms : app->frame_ms * 0.95f + ms * 0.05f;
@@ -844,7 +862,16 @@ ENTRYPOINT(argc, argv)
 		diagram_load_template(diagram, "arch");
 	}
 
-	// Headless SVG export mode (no window needed!)
+	// Headless exports (no window needed), png renders through the window below
+	if(args.export_any[0] && !path_has_extension(args.export_any, ".png")) {
+		Settings s;
+		settings_default(&s);
+		for(u32 i = 0; i < args.set_count; ++i) settings_set(&s, args.sets[i]);
+		char message[256];
+		b32 ok = diagram_export_by_extension(diagram, args.export_any, args.export_arg, s.colors, message, sizeof(message));
+		printf("%s\n", message);
+		return ok ? 0 : 1;
+	}
 	if(args.export_svg[0]) {
 		Settings s;
 		settings_default(&s);

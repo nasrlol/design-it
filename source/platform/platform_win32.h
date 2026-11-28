@@ -68,6 +68,10 @@ internal void win32_window_request_frame(PlatformWindow *window);
 internal void win32_window_cancel_frame(PlatformWindow *window);
 internal b32  win32_window_frame_ready(PlatformWindow *window);
 internal void win32_window_set_cursor(PlatformWindow *window, PlatformCursor cursor);
+internal void    win32_clipboard_set(PlatformWindow *window, const char *data, u64 size);
+internal String8 win32_clipboard_get(PlatformWindow *window, Arena *arena);
+#define PlatformClipboardSet(window, data, size) win32_clipboard_set(window, data, size)
+#define PlatformClipboardGet(window, arena)      win32_clipboard_get(window, arena)
 
 #define PlatformWindowOpen(arena, params)                                win32_window_open(arena, params)
 #define PlatformWindowPump(window, input, timeout_ns, fds, count, ready) win32_window_pump(window, input, timeout_ns, fds, count, ready)

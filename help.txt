@@ -22,10 +22,10 @@ CONTENTS
   7. Tables: outline, inspector, edges, layers, ...
   8. Panels and tabs: keyboard
   9. Nodes: kinds, sections and members
- 10. Edges: kinds, creating, routing
+ 10. Edges: kinds, creating, routing, bends
  11. Layout and alignment
  12. Layers and focus mode
- 13. Saving and exporting
+ 13. Saving and exporting (SVG, PNG, Mermaid, PlantUML)
  14. The .dit.txt text format
  15. Scanning C / C++ code
  16. All commands
@@ -33,6 +33,10 @@ CONTENTS
  18. Command line options
  19. Platform notes: Windows, macOS, Linux
  20. Troubleshooting
+ 21. Documentation and source links
+ 22. Copy and paste
+ 23. Sequence diagrams
+ 24. Mermaid and PlantUML
 
 
 1. GETTING STARTED
@@ -41,7 +45,7 @@ CONTENTS
   Start design-it with no arguments and it opens a showcase diagram. To
   start from something else:
 
-    - drag a .dit / .dit.txt file onto the window (see 2)
+    - drag a .dit / .dit.txt / .mmd / .puml file onto the window (see 2)
     - type :open path/to/file.dit.txt and press Enter
     - type :tpl uml (or arch, ecs, microservices, compiler, stress)
     - drag a source folder onto the window to scan its C / C++ headers
@@ -84,6 +88,11 @@ CONTENTS
 
     .dit.txt   readable text (recommended, diffable, editable by hand)
     .dit       compact binary snapshot, loads instantly, not for editing
+    .mmd       Mermaid (class, flowchart, sequence, state, er diagrams)
+    .puml      PlantUML (class style and sequence diagrams)
+
+  Mermaid and PlantUML files are converted when they open and laid out
+  automatically. :save writes .dit.txt again (see 24).
 
 
 3. THE WORKSPACE: PANELS, TABS AND VIEWS
@@ -103,6 +112,7 @@ CONTENTS
     palette     add nodes by kind, load templates
     source      the live .dit.txt text of the diagram
     views       list of every view, Enter opens one
+    docs        documentation and source link of the selection (21)
     help        this manual
     appearance, colors, canvas, layout, behaviour, performance, info
                 settings groups (see 17)
@@ -150,6 +160,12 @@ CONTENTS
   corner of a node           resize it
   Double click a node        rename it
   Double click an edge       edit its label
+  Drag a selected edge's     add a bend there (the dots in the middle of
+  segment dots               its segments); drag a square to move a bend,
+                             double click a square to remove it
+  Drag along a lifeline      draw a sequence message (23)
+  Click the doc / link mark  in a node header: edit its documentation /
+                             open its source link (21)
   Right drag node to node    create an edge (of the current edge tool, e)
   Drag a port dot            create an edge (port dots show on hover)
   Middle drag, or right
@@ -178,7 +194,11 @@ CONTENTS
   i                   rename the node, or edit the selected edge's label
   I                   floating inspector on / off
   c                   collapse / expand the selected node
-  yy                  duplicate the selected node
+  yy  / Ctrl+c        copy the selection (22)
+  p   / Ctrl+v        paste at the mouse;  P pastes in place
+  x   / Ctrl+x        cut;  dd also keeps what it deleted for p
+  D                   duplicate the selected node
+  gx / gf             open the node's source link online / in your editor
   dd / Delete         delete the selection
   u / Ctrl+r          undo / redo (Ctrl+z also undoes)
   e                   cycle the edge tool (-> ..> -|> ..|> *-> o-> ...)
@@ -234,9 +254,11 @@ CONTENTS
   header              reorder / resize columns (:columns shows hidden)
 
   Inspector, for a node: name, kind, stereotype, border, accent color,
-  tag, note, geometry, collapsed, pinned, then its sections and members.
-  For an edge: relationship, routing, label, multiplicities, ports, tag,
-  color. Choice fields (kind, routing, ...) change with h / l.
+  tag, note, documentation, source link, geometry, collapsed, pinned,
+  then its sections and members. For an edge: relationship, routing,
+  label, multiplicities, ports, tag, color, documentation, bends. With
+  nothing selected: the diagram's title, routing, documentation and repo.
+  Choice fields (kind, routing, ...) change with h / l.
 
 
 8. PANELS AND TABS: KEYBOARD
@@ -268,6 +290,8 @@ CONTENTS
   storage    slab on top                   databases, queues, caches
   state      rounded pill                  state machine states, phases
   note       folded corner                 notes, decisions, legends
+  lifeline   box + dashed line down        sequence diagram participant
+  actor      stick figure + line           sequence diagram actor
 
   Change the kind any time: inspector, move to "kind", press h or l.
 
@@ -302,6 +326,8 @@ CONTENTS
   ~>      async           message, event, queue
   <->     bidirectional   two way
   --      link            undirected
+  ->>     message         sequence call (between lifelines)
+  -->>    reply           sequence return, dashed
 
   Create: right-drag from a node onto another, or drag a port dot, or
   :connect <key1> <key2>. The new edge uses the current edge tool (press
@@ -313,6 +339,14 @@ CONTENTS
 
   :route ortho|straight|bezier sets the default routing for the diagram.
 
+  Bends: select an edge and small dots appear in the middle of its
+  segments. Drag one to put a bend there; the edge then runs through its
+  bends (with right angles when the routing is orthogonal). Drag the
+  square of a bend to move it, double click it to remove it. Bends move
+  with their nodes when both ends are dragged together. Up to 8 bends per
+  edge. "bends" in the inspector (Enter) or :straighten removes them.
+  Automatic layout removes bends, they would point at the old places.
+
 
 11. LAYOUT AND ALIGNMENT
 ------------------------
@@ -322,6 +356,7 @@ CONTENTS
   :layout lr           layered, left to right (good for pipelines)
   :layout force        spring layout, untangles dense graphs
   :layout grid         simple grid
+  :layout sequence     lifelines in a row, messages evenly spaced (:seq)
 
   Select several nodes (shift click or box select), then:
 
@@ -349,11 +384,20 @@ CONTENTS
   :save                    save to the opened file (or diagram.dit.txt)
   :save name.dit.txt       save as readable text
   :save name.dit           save as binary
-  :export name.svg         export a vector image in the current colors
+  :export name.svg         vector image in the current colors (links are
+                           clickable, docs show as hover text)
+  :export name.png [2]     picture, 2 pixels per unit by default; any size,
+                           it is drawn in window sized tiles (the window
+                           shows the tiles for a moment)
+  :export name.mmd [style] Mermaid; style is class, flowchart or sequence
+                           (picked from the diagram when left out)
+  :export name.md          Mermaid in a ```mermaid block (GitHub renders it)
+  :export name.puml        PlantUML
+  :export name.dit.txt     the text format, without changing the open file
 
-  The format is chosen by extension: .dit is binary, anything else is
-  text. Exporting without a window: design-it file.dit.txt
-  --export-svg=out.svg
+  :save picks the format by extension: .dit is binary, anything else is
+  text. Exporting without a window: design-it file.dit.txt --export=out.svg
+  (also .mmd .puml .dit.txt); --export=out.png needs a display.
 
 
 14. THE .dit.txt TEXT FORMAT
@@ -383,10 +427,19 @@ CONTENTS
     rt ==> job : "runs" route=bezier tag=hot
 
   Nodes:   <kind> "<name>" [id=key] [stereo="text"] [tag=name]
-           [color=#RRGGBB] [x=N y=N] [w=N h=N] [collapsed=1] [{ body }]
-  Body:    note "text", section "title" { members }, child nodes
+           [color=#RRGGBB] [link="path/file.c:42"] [x=N y=N] [w=N h=N]
+           [collapsed=1] [pinned=1] [{ body }]
+  Body:    note "text", doc """ ... """, section "title" { members },
+           child nodes
   Edges:   <key> <symbol> <key> [: "label"] [[from -> to]]
-           [route=mode] [tag=x]
+           [route=mode] [from=north|south|east|west] [to=...] [tag=x]
+           [color=#RRGGBB] [via=x,y;x,y] [y=N] [{ doc """ ... """ }]
+           via= are the bends, y= the height of a sequence message
+  Diagram: diagram "title" [routing=mode] [repo="url"] [ref="branch"]
+           [root="path"], then an optional doc """ ... """
+  Docs:    doc """ on its own line, the text, """ on its own line. The
+           text keeps its line breaks; indentation up to the block's is
+           removed. Strings in quotes escape \" and \\.
   Comments start with # or //.
 
   Leave out x= / y= and the diagram is laid out automatically when it
@@ -400,7 +453,9 @@ CONTENTS
   window.
 
   Reads .h / .hpp files (four folder levels deep), skipping build,
-  protocols and node_modules. Every folder becomes a module; struct,
+  protocols and node_modules. Every node links to its file and line, and
+  the repo url comes from the checkout's origin remote, so gx opens the
+  definition online and gf in your editor (21). Every folder becomes a module; struct,
   class and enum definitions become nodes with their fields; base
   classes become inheritance edges, embedded fields composition edges
   and pointer fields association edges, attached to the field's row. The
@@ -415,11 +470,22 @@ CONTENTS
 ----------------
 
   :help [topic]                  this manual, jump to a topic
-  :open <file>                   open a .dit / .dit.txt (or scan a folder)
+  :open <file>                   open .dit / .dit.txt / .mmd / .puml
+                                 (or scan a folder)
+  :import <file>                 merge a file into this diagram
   :save [file]                   save (.dit binary, otherwise text)
-  :export <file.svg>             export an svg
+  :export <file> [opt]           .svg .png [scale] .mmd [style] .md .puml
+  :doc                           edit the documentation (21)
+  :link <path:line | url>        set the node's source link
+  :browse / :src                 open the link online / in the editor
+  :repo <url> [ref] | detect     where links open online
+  :root <path>                   local checkout the links start from
+  :copy / :paste                 clipboard (22)
+  :straighten                    remove bends from the selected edges
+  :seq                           re-space a sequence diagram
   :scan <file or folder>         build a diagram from C / C++ headers
-  :tpl <name>                    arch ecs microservices compiler uml ...
+  :tpl <name>                    arch ecs microservices compiler uml
+                                 sequence stress
   :clear                         empty diagram
   :add <kind> <name>             add a node
   :connect <key> <key>           connect two nodes by key
@@ -481,6 +547,9 @@ CONTENTS
                         compiler uml stress)
   --scan=<path>         start from scanned C / C++ headers
   --export-svg=<file>   write an svg and exit (no window needed)
+  --export=<file>       export by extension and exit: .svg .mmd .md .puml
+                        .dit.txt .dit without a window, .png with one
+  --export-style=<s>    .mmd: class | flowchart | sequence, .png: scale
   --set="name=value"    change a setting for this run (repeatable)
   --open=<view>         open or focus a view at startup
   --layer               overlay window (no frame, always on top)
@@ -545,3 +614,107 @@ CONTENTS
 
   Start completely fresh
       Delete state.bin (see 17).
+
+
+21. DOCUMENTATION AND SOURCE LINKS
+----------------------------------
+
+  Every node, every edge and the diagram itself can carry documentation:
+  as much text as you like, with line breaks. Nodes also carry a source
+  link that points at the code they describe.
+
+  Writing docs:
+    - select a node or edge, then :doc, or Enter on "documentation" in the
+      inspector or the floating card, or click the doc mark in the node's
+      header (three short lines, shown when there is documentation)
+    - with nothing selected :doc edits the diagram's own documentation
+
+  The editor: type, Enter for a new line, arrows / Home / End / Page Up
+  and Down move, Ctrl+v pastes, Ctrl+s (or Ctrl+Enter) saves, Esc
+  cancels (with changes it asks for a second Esc).
+
+  Reading docs: the docs view (:view docs) shows the selection's doc,
+  link and repo, wrapped to the panel. Hover the doc mark on the canvas
+  for a tooltip. / searches documentation text too.
+
+  Source links: "path/in/repo.c:42" (also "file.c#L42", "file.c" or a full
+  https:// url). Set one with :link, or "source link" in the inspector.
+  A node with a link shows the link mark (an arrow out of a box).
+
+    gx, :browse, click the mark   open it online
+    gf, :src                      open the file in your editor
+
+  Online needs the repo: :repo https://github.com/you/project main, or
+  :repo detect to read it from the git checkout (origin remote and the
+  current branch). GitHub, GitLab, Gitea, Codeberg and Bitbucket urls are
+  built for you; anything else takes a template with {path} {line} {ref}:
+
+    :repo https://cgit.example.org/proj/tree/{path}?h={ref}#n{line}
+
+  Locally, links start from :root when set (absolute, or relative to the
+  diagram file), otherwise from the git checkout around the diagram file.
+  gf opens the file with the system opener, or at the exact line with
+  DESIGN_IT_EDITOR set, for example:
+
+    export DESIGN_IT_EDITOR="code -g {file}:{line}"
+    export DESIGN_IT_EDITOR="zed {file}:{line}"
+    export DESIGN_IT_EDITOR="kitty nvim +{line} {file}"
+
+  In exports: SVG nodes link to their url and show their docs on hover,
+  Mermaid and PlantUML get click links and docs as comments.
+
+
+22. COPY AND PASTE
+------------------
+
+  yy (or Ctrl+c, :copy) copies the selected nodes, everything inside
+  selected modules, and the edges between them. p (Ctrl+v) pastes at the
+  mouse, P pastes at the original place. x / Ctrl+x cut. dd deletes and
+  keeps the deleted nodes for p, without touching the system clipboard.
+
+  The clipboard holds plain .dit.txt text: paste it into an editor, a
+  chat or a commit message, and paste it into another design-it window.
+  Pasting Mermaid or PlantUML text (from a README, an issue, a wiki)
+  converts it and drops it at the mouse.
+
+  In any text field Ctrl+v pastes the clipboard text.
+
+
+23. SEQUENCE DIAGRAMS
+---------------------
+
+  Participants are lifeline (box) and actor (stick figure) nodes; :add
+  lifeline Client, the palette, or :tpl sequence for an example. Messages
+  are edges between lifelines, drawn as horizontal arrows:
+
+    ->>   message (call), solid with a filled arrow
+    -->>  reply, dashed with an open arrow
+    ~>    async message
+
+  Draw one by dragging along a lifeline (below its box) onto another, or
+  onto itself for a self call; it lands at the height you started at.
+  Drag a message up or down to reorder it. Move a lifeline by its box;
+  its messages follow. Lifelines grow to fit their messages. :seq (or
+  :layout sequence) lines the participants up and spaces the messages
+  evenly. Modules make fragment frames (loop, alt, ...) and notes work as
+  anywhere else.
+
+
+24. MERMAID AND PLANTUML
+------------------------
+
+  Open (or drop, or :import to merge, or paste) .mmd / .mermaid and
+  .puml / .plantuml files, or Markdown ```mermaid blocks:
+
+    Mermaid    classDiagram, flowchart / graph (subgraphs, shapes,
+               link labels, click links), sequenceDiagram (participants,
+               actors, notes, loop / alt / opt frames, autonumber),
+               stateDiagram, erDiagram
+    PlantUML   class, interface, enum, abstract, entity, package,
+               namespace, component, database, notes, [[links]],
+               relations with multiplicities; sequence diagrams with
+               participants, notes and alt / loop groups
+
+  Styling (colors, classDef, skinparam) is dropped, structure, labels,
+  multiplicities and links are kept. Export goes the other way with
+  :export name.mmd / name.md / name.puml (13).

@@ -97,6 +97,7 @@ internal void wayland_keyboard_key(void *data, struct wl_keyboard *keyboard, u32
 {
 	WaylandState *state   = (WaylandState *)data;
 	state->input.changed = true;
+	state->input_serial  = serial;
 	b32           pressed = (key_state == WL_KEYBOARD_KEY_STATE_PRESSED);
 
 	if(pressed) {
@@ -177,6 +178,7 @@ internal void wayland_pointer_button(void *data, struct wl_pointer *pointer, u32
 	WaylandState *state       = (WaylandState *)data;
 	state->input.changed = true;
 	state->last_button_serial = serial;
+	state->input_serial       = serial;
 	// BTN_LEFT, BTN_RIGHT, BTN_MIDDLE are consecutive
 	if(button >= BTN_LEFT && button <= BTN_MIDDLE) {
 		wayland_button_update(&state->input.mouse[button - BTN_LEFT], button_state == WL_POINTER_BUTTON_STATE_PRESSED);
@@ -347,8 +349,10 @@ global_variable const struct zwlr_layer_surface_v1_listener wayland_layer_surfac
 };
 
 //- drag and drop
-// NOTE: only file drops: we accept text/uri-list, read it through a pipe on drop and turn the
-// file:// uris into paths for PlatformInput.drop_paths. selections (the clipboard) are ignored.
+// NOTE: file drops: we accept text/uri-list, read it through a pipe on drop and turn the file://
+// uris into paths for PlatformInput.drop_paths. the clipboard is the same machinery: the
+// compositor announces the selection's offer, we read text from it on paste and serve our own
+// wl_data_source on copy.
 
 #define WAYLAND_URI_LIST_MIME "text/uri-list"
 
@@ -357,6 +361,14 @@ internal void wayland_data_offer_offer(void *data, struct wl_data_offer *offer, 
 	WaylandState *state = (WaylandState *)data;
 	if(offer == state->pending_offer && CstringIsMatch(mime_type, WAYLAND_URI_LIST_MIME)) {
 		state->pending_offer_uri = true;
+	}
+	if(offer == state->pending_offer && (CstringIsMatch(mime_type, "text/plain;charset=utf-8") || CstringIsMatch(mime_type, "UTF8_STRING") ||
+	                                     CstringIsMatch(mime_type, "text/plain") || CstringIsMatch(mime_type, "TEXT"))) {
+		// NOTE: the first text type wins, the utf-8 one when it comes first (it usually does)
+		if(!state->pending_offer_text || CstringIsMatch(mime_type, "text/plain;charset=utf-8")) {
+			snprintf(state->selection_mime, sizeof(state->selection_mime), "%s", mime_type);
+		}
+		state->pending_offer_text = true;
 	}
 }
 
@@ -372,8 +384,9 @@ global_variable const struct wl_data_offer_listener wayland_data_offer_listener 
 internal void wayland_data_device_data_offer(void *data, struct wl_data_device *device, struct wl_data_offer *offer)
 {
 	WaylandState *state      = (WaylandState *)data;
-	state->pending_offer     = offer;
-	state->pending_offer_uri = false;
+	state->pending_offer      = offer;
+	state->pending_offer_uri  = false;
+	state->pending_offer_text = false;
 	wl_data_offer_add_listener(offer, &wayland_data_offer_listener, state);
 }
 
@@ -451,10 +464,71 @@ internal void wayland_data_device_drop(void *data, struct wl_data_device *device
 internal void wayland_data_device_selection(void *data, struct wl_data_device *device, struct wl_data_offer *offer)
 {
 	WaylandState *state = (WaylandState *)data;
-	if(offer && offer != state->drag_offer) {
-		if(state->pending_offer == offer) state->pending_offer = NULL;
-		wl_data_offer_destroy(offer);
+	// NOTE: the old selection offer is dead once a new one (or none) is announced
+	if(state->selection_offer && state->selection_offer != offer && state->selection_offer != state->drag_offer) {
+		wl_data_offer_destroy(state->selection_offer);
 	}
+	state->selection_offer      = offer;
+	state->selection_offer_text = offer && offer == state->pending_offer && state->pending_offer_text;
+	if(offer && state->pending_offer == offer) state->pending_offer = NULL;
+}
+
+//- clipboard: our data source
+
+internal void wayland_source_target(void *data, struct wl_data_source *source, const char *mime_type) {}
+
+internal void wayland_source_send(void *data, struct wl_data_source *source, const char *mime_type, s32 fd)
+{
+	WaylandState *state = (WaylandState *)data;
+	if(source == state->clip_source && state->clip_data) {
+		u64 sent = 0;
+		while(sent < state->clip_size) {
+			ssize_t n = write(fd, state->clip_data + sent, state->clip_size - sent);
+			if(n > 0) { sent += (u64)n; continue; }
+			if(n < 0 && errno == EINTR) continue;
+			break;
+		}
+	}
+	close(fd);
+}
+
+internal void wayland_source_cancelled(void *data, struct wl_data_source *source)
+{
+	WaylandState *state = (WaylandState *)data;
+	if(source == state->clip_source) state->clip_source = NULL;
+	wl_data_source_destroy(source);
+}
+
+internal void wayland_source_dnd_drop_performed(void *data, struct wl_data_source *source) {}
+internal void wayland_source_dnd_finished(void *data, struct wl_data_source *source) {}
+internal void wayland_source_action(void *data, struct wl_data_source *source, u32 action) {}
+
+global_variable const struct wl_data_source_listener wayland_source_listener = {
+	wayland_source_target,
+	wayland_source_send,
+	wayland_source_cancelled,
+	wayland_source_dnd_drop_performed,
+	wayland_source_dnd_finished,
+	wayland_source_action,
+};
+
+// NOTE: runs inside the pump (host code), so the listener above never lives in a hot reloaded .so
+internal void wayland_apply_clipboard(WaylandState *state)
+{
+	if(!state->clip_pending) return;
+	state->clip_pending = false;
+	if(!state->data_device_manager || !state->data_device) return;
+	struct wl_data_source *source = wl_data_device_manager_create_data_source(state->data_device_manager);
+	if(!source) return;
+	wl_data_source_add_listener(source, &wayland_source_listener, state);
+	wl_data_source_offer(source, "text/plain;charset=utf-8");
+	wl_data_source_offer(source, "text/plain");
+	wl_data_source_offer(source, "UTF8_STRING");
+	wl_data_source_offer(source, "TEXT");
+	wl_data_source_offer(source, "STRING");
+	wl_data_device_set_selection(state->data_device, source, state->input_serial);
+	// NOTE: the old source gets a cancelled event, which destroys it
+	state->clip_source = source;
 }
 
 global_variable const struct wl_data_device_listener wayland_data_device_listener = {
@@ -606,6 +680,8 @@ internal b32 wayland_window_pump(PlatformWindow *window, PlatformInput *input, s
 		s64 repeat_ns = (state->repeat_next_ns > now) ? (s64)(state->repeat_next_ns - now) : 0;
 		timeout_ns    = (timeout_ns < 0) ? repeat_ns : Min(timeout_ns, repeat_ns);
 	}
+
+	wayland_apply_clipboard(state);
 
 	while(wl_display_prepare_read(state->display) != 0) {
 		if(wl_display_dispatch_pending(state->display) == -1) {
@@ -809,4 +885,54 @@ internal void wayland_window_close(PlatformWindow *window)
 	if(state->xkb_keymap)    xkb_keymap_unref(state->xkb_keymap);
 	if(state->xkb_context)   xkb_context_unref(state->xkb_context);
 	wl_display_disconnect(state->display);
+}
+
+//- clipboard api (called from the ui, which may be a hot reloaded .so: no listeners created here)
+
+internal void wayland_clipboard_set(PlatformWindow *window, const char *data, u64 size)
+{
+	WaylandState *state = &window->wayland;
+	free(state->clip_data);
+	state->clip_data = (char *)malloc(size + 1);
+	if(!state->clip_data) { state->clip_size = 0; return; }
+	MemCpy(state->clip_data, data, size);
+	state->clip_data[size] = 0;
+	state->clip_size    = size;
+	state->clip_pending = true;
+}
+
+internal String8 wayland_clipboard_get(PlatformWindow *window, Arena *arena)
+{
+	WaylandState *state = &window->wayland;
+	// NOTE: our own selection: reading it through the compositor would wait on ourselves
+	if((state->clip_source || state->clip_pending) && state->clip_data) {
+		u8 *copy = PushArray(arena, u8, state->clip_size + 1);
+		MemCpy(copy, state->clip_data, state->clip_size);
+		copy[state->clip_size] = 0;
+		return ToString8Size(copy, state->clip_size);
+	}
+	if(!state->selection_offer || !state->selection_offer_text) return str8_zero();
+	int fds[2];
+	if(pipe2(fds, O_CLOEXEC) != 0) return str8_zero();
+	wl_data_offer_receive(state->selection_offer, state->selection_mime[0] ? state->selection_mime : "text/plain;charset=utf-8", fds[1]);
+	close(fds[1]);
+	wl_display_flush(state->display);
+
+	u64 cap  = MiB(1);
+	u8 *out  = PushArray(arena, u8, cap + 1);
+	u64 size = 0;
+	u64 deadline = time_now_ns() + 500000000ull; // a client that never writes doesn't hang us
+	for(;;) {
+		s64 left = (s64)(deadline - time_now_ns());
+		if(left <= 0) break;
+		struct pollfd pfd = {fds[0], POLLIN, 0};
+		if(poll(&pfd, 1, (int)(left / 1000000ll) + 1) <= 0) break;
+		ssize_t got = read(fds[0], out + size, cap - size);
+		if(got > 0) { size += (u64)got; if(size >= cap) break; continue; }
+		if(got < 0 && errno == EINTR) continue;
+		break;
+	}
+	close(fds[0]);
+	out[size] = 0;
+	return ToString8Size(out, size);
 }

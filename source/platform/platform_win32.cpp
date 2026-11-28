@@ -704,3 +704,55 @@ internal void win32_window_close(PlatformWindow *window)
 	state->hwnd  = NULL;
 	state->timer = NULL;
 }
+
+//- clipboard: CF_UNICODETEXT, \n becomes \r\n on the way out and back
+
+internal void win32_clipboard_set(PlatformWindow *window, const char *data, u64 size)
+{
+	if(!OpenClipboard(window->win32.hwnd)) return;
+	EmptyClipboard();
+	u64 lines = 0;
+	for(u64 i = 0; i < size; ++i) lines += (data[i] == '\n');
+	char *crlf = (char *)malloc(size + lines + 1);
+	u64   n    = 0;
+	if(crlf) {
+		for(u64 i = 0; i < size; ++i) {
+			if(data[i] == '\n' && (i == 0 || data[i - 1] != '\r')) crlf[n++] = '\r';
+			crlf[n++] = data[i];
+		}
+		crlf[n] = 0;
+		int wide = MultiByteToWideChar(CP_UTF8, 0, crlf, (int)n, NULL, 0);
+		HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, ((SIZE_T)wide + 1) * sizeof(WCHAR));
+		if(memory) {
+			WCHAR *out = (WCHAR *)GlobalLock(memory);
+			MultiByteToWideChar(CP_UTF8, 0, crlf, (int)n, out, wide);
+			out[wide] = 0;
+			GlobalUnlock(memory);
+			if(!SetClipboardData(CF_UNICODETEXT, memory)) GlobalFree(memory);
+		}
+		free(crlf);
+	}
+	CloseClipboard();
+}
+
+internal String8 win32_clipboard_get(PlatformWindow *window, Arena *arena)
+{
+	String8 result = str8_zero();
+	if(!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(window->win32.hwnd)) return result;
+	HANDLE memory = GetClipboardData(CF_UNICODETEXT);
+	WCHAR *text   = memory ? (WCHAR *)GlobalLock(memory) : NULL;
+	if(text) {
+		int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+		if(bytes > 0) {
+			u8 *out = PushArray(arena, u8, (u64)bytes + 1);
+			WideCharToMultiByte(CP_UTF8, 0, text, -1, (char *)out, bytes, NULL, NULL);
+			u64 n = 0;
+			for(int i = 0; i < bytes && out[i]; ++i) if(out[i] != '\r') out[n++] = out[i];
+			out[n] = 0;
+			result = ToString8Size(out, n);
+		}
+		GlobalUnlock(memory);
+	}
+	CloseClipboard();
+	return result;
+}

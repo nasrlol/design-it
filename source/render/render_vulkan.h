@@ -67,6 +67,14 @@ struct VulkanRenderer {
 	VkBuffer       readback;
 	VkDeviceMemory readback_memory;
 	void          *readback_mapped;
+	u64            readback_size;
+	//- in memory capture (png export): set capture_request, after vk_render capture_ready says
+	// readback_mapped holds capture_width x capture_height pixels, bgra when capture_bgra
+	b32            capture_request;
+	b32            capture_ready;
+	b32            capture_bgra;
+	u32            capture_width;
+	u32            capture_height;
 
 	//- profiling
 	f32 wait_ms;     // fence: waiting for the gpu to finish the frame before last

@@ -97,6 +97,44 @@ internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 	if(routing == ROUTE_AUTO) routing = ROUTE_ORTHOGONAL;
 	out->routing = routing;
 
+	//- sequence message: a horizontal arrow at msg_y between the lifelines (or a loop on one)
+	if(diagram_edge_is_message(d, edge_index)) {
+		f32 y  = e->msg_y;
+		f32 ax = node_kind_is_lifeline(a->kind) ? a->x + a->w * 0.5f : 0.0f;
+		f32 bx = node_kind_is_lifeline(b->kind) ? b->x + b->w * 0.5f : 0.0f;
+		if(!node_kind_is_lifeline(a->kind)) ax = (b->x + b->w * 0.5f >= a->x + a->w * 0.5f) ? a->x + a->w : a->x;
+		if(!node_kind_is_lifeline(b->kind)) bx = (a->x + a->w * 0.5f >= b->x + b->w * 0.5f) ? b->x + b->w : b->x;
+		out->routing = ROUTE_ORTHOGONAL;
+		if(e->src == e->dst) {
+			f32 w = 44.0f;
+			out->point_count  = 4;
+			out->points[0]    = Vec2f{ax + 5.0f, y};
+			out->points[1]    = Vec2f{ax + w, y};
+			out->points[2]    = Vec2f{ax + w, y + 22.0f};
+			out->points[3]    = Vec2f{ax + 5.0f, y + 22.0f};
+			out->src_dir      = Vec2f{1.0f, 0.0f};
+			out->dst_dir      = Vec2f{-1.0f, 0.0f};
+			out->label_pos    = Vec2f{ax + w + 8.0f, y + 11.0f};
+			out->src_mult_pos = out->points[0];
+			out->dst_mult_pos = out->points[3];
+			out->bounds       = Rect{ax - 8.0f, y - 24.0f, ax + w + 200.0f, y + 46.0f};
+			return true;
+		}
+		f32 dir = (bx >= ax) ? 1.0f : -1.0f;
+		Vec2f p0 = {ax + dir * 5.0f, y};
+		Vec2f p1 = {bx - dir * 5.0f, y};
+		out->point_count  = 2;
+		out->points[0]    = p0;
+		out->points[1]    = p1;
+		out->src_dir      = Vec2f{dir, 0.0f};
+		out->dst_dir      = Vec2f{dir, 0.0f};
+		out->label_pos    = Vec2f{(p0.x + p1.x) * 0.5f, y - 12.0f};
+		out->src_mult_pos = Vec2f{p0.x + dir * 14.0f, y + 12.0f};
+		out->dst_mult_pos = Vec2f{p1.x - dir * 24.0f, y + 12.0f};
+		out->bounds       = Rect{Min(p0.x, p1.x) - 12.0f, y - 30.0f, Max(p0.x, p1.x) + 12.0f, y + 18.0f};
+		return true;
+	}
+
 	s32 rank = 0, total = 1;
 	edge_parallel_slot(d, edge_index, &rank, &total);
 	f32 slot_offset = (total > 1) ? ((f32)rank - (f32)(total - 1) * 0.5f) * 18.0f : 0.0f;
@@ -135,6 +173,21 @@ internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 	u32 src_side = e->src_port;
 	u32 dst_side = e->dst_port;
 	b32 prefer_h = (e->src_member >= 0 || e->dst_member >= 0) || (fabsf(dx) * 0.85f >= fabsf(dy));
+	if(e->waypoint_count > 0) {
+		// NOTE: with bends the ends face their nearest bend, not the other node
+		Vec2f first = e->waypoints[0];
+		Vec2f last  = e->waypoints[e->waypoint_count - 1];
+		if(src_side == PORT_AUTO) {
+			f32 sx = first.x - acx, sy = first.y - acy;
+			b32 h  = (e->src_member >= 0) || fabsf(sx) * a->h >= fabsf(sy) * a->w;
+			src_side = h ? ((sx >= 0.0f) ? PORT_EAST : PORT_WEST) : ((sy >= 0.0f) ? PORT_SOUTH : PORT_NORTH);
+		}
+		if(dst_side == PORT_AUTO) {
+			f32 tx = last.x - bcx, ty = last.y - bcy;
+			b32 h  = (e->dst_member >= 0) || fabsf(tx) * b->h >= fabsf(ty) * b->w;
+			dst_side = h ? ((tx >= 0.0f) ? PORT_EAST : PORT_WEST) : ((ty >= 0.0f) ? PORT_SOUTH : PORT_NORTH);
+		}
+	}
 	if(src_side == PORT_AUTO) {
 		if(prefer_h) src_side = (dx >= 0.0f) ? PORT_EAST : PORT_WEST;
 		else         src_side = (dy >= 0.0f) ? PORT_SOUTH : PORT_NORTH;
@@ -164,21 +217,67 @@ internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 	} else if(e->waypoint_count > 0) {
 		p0 = node_port_point(d, e->src, src_side, e->src_member, slot_offset);
 		p1 = node_port_point(d, e->dst, dst_side, e->dst_member, slot_offset);
-		out->routing     = ROUTE_STRAIGHT;
+		Vec2f via[DIAGRAM_MAX_WAYPOINTS + 2];
+		u32   via_count = 0;
+		via[via_count++] = p0;
+		for(u32 w = 0; w < e->waypoint_count && w < DIAGRAM_MAX_WAYPOINTS; ++w) via[via_count++] = e->waypoints[w];
+		via[via_count++] = p1;
 		out->point_count = 0;
-		out->points[out->point_count++] = p0;
-		for(u32 w = 0; w < e->waypoint_count && out->point_count + 1 < EDGE_PATH_MAX_POINTS; ++w) {
-			out->points[out->point_count++] = e->waypoints[w];
+		if(routing == ROUTE_ORTHOGONAL) {
+			// NOTE: manhattan through every bend: each leg gets one elbow, legs alternate between
+			// horizontal-first and vertical-first, the first leg leaves along the source port's
+			// axis and the last one arrives along the target port's
+			b32 horizontal = (src_side == PORT_EAST || src_side == PORT_WEST);
+			b32 end_h      = (dst_side == PORT_EAST || dst_side == PORT_WEST);
+			Vec2f pts[EDGE_PATH_MAX_POINTS];
+			u32   n = 0;
+			pts[n++] = via[0];
+			for(u32 i = 0; i + 1 < via_count && n + 2 < EDGE_PATH_MAX_POINTS; ++i) {
+				Vec2f from = via[i], to = via[i + 1];
+				b32   last_leg = (i + 2 == via_count);
+				b32   first_h  = horizontal;
+				if(last_leg) first_h = !end_h; // arrive along the target's axis
+				if(fabsf(from.x - to.x) > 0.5f && fabsf(from.y - to.y) > 0.5f) {
+					pts[n++] = first_h ? Vec2f{to.x, from.y} : Vec2f{from.x, to.y};
+					horizontal = !first_h; // the leg ended in the other direction
+				} else {
+					horizontal = fabsf(from.y - to.y) <= 0.5f;
+				}
+				pts[n++]   = to;
+				horizontal = !horizontal; // the next leg turns
+			}
+			// drop duplicates and collinear middles
+			for(u32 i = 0; i < n; ++i) {
+				u32 c = out->point_count;
+				if(c > 0 && fabsf(pts[i].x - out->points[c - 1].x) < 0.5f && fabsf(pts[i].y - out->points[c - 1].y) < 0.5f) continue;
+				if(c >= 2) {
+					Vec2f u = out->points[c - 2], v = out->points[c - 1], w = pts[i];
+					if((fabsf(u.x - v.x) < 0.5f && fabsf(v.x - w.x) < 0.5f) || (fabsf(u.y - v.y) < 0.5f && fabsf(v.y - w.y) < 0.5f)) {
+						out->points[c - 1] = w;
+						continue;
+					}
+				}
+				out->points[out->point_count++] = pts[i];
+			}
+			if(out->point_count < 2) { out->points[0] = p0; out->points[1] = p1; out->point_count = 2; }
+			out->routing = ROUTE_ORTHOGONAL;
+		} else {
+			out->routing = ROUTE_STRAIGHT;
+			for(u32 i = 0; i < via_count; ++i) out->points[out->point_count++] = via[i];
 		}
-		out->points[out->point_count++] = p1;
 		Vec2f s0 = out->points[0], s1 = out->points[1];
 		f32   sl = Max(sqrtf((s1.x - s0.x) * (s1.x - s0.x) + (s1.y - s0.y) * (s1.y - s0.y)), 1e-4f);
 		out->src_dir = Vec2f{(s1.x - s0.x) / sl, (s1.y - s0.y) / sl};
 		Vec2f d0 = out->points[out->point_count - 2], d1 = out->points[out->point_count - 1];
 		f32   dl = Max(sqrtf((d1.x - d0.x) * (d1.x - d0.x) + (d1.y - d0.y) * (d1.y - d0.y)), 1e-4f);
 		out->dst_dir = Vec2f{(d1.x - d0.x) / dl, (d1.y - d0.y) / dl};
-		u32 mid = out->point_count / 2;
-		out->label_pos = Vec2f{(out->points[mid - 1].x + out->points[mid].x) * 0.5f, (out->points[mid - 1].y + out->points[mid].y) * 0.5f};
+		f32 best_len = -1.0f;
+		u32 best_seg = 0;
+		for(u32 i = 0; i + 1 < out->point_count; ++i) {
+			f32 sl = fabsf(out->points[i + 1].x - out->points[i].x) + fabsf(out->points[i + 1].y - out->points[i].y);
+			if(sl > best_len) { best_len = sl; best_seg = i; }
+		}
+		out->label_pos = Vec2f{(out->points[best_seg].x + out->points[best_seg + 1].x) * 0.5f, (out->points[best_seg].y + out->points[best_seg + 1].y) * 0.5f};
 		out->src_mult_pos = Vec2f{p0.x + out->src_dir.x * 18.0f, p0.y + out->src_dir.y * 18.0f - 10.0f};
 		out->dst_mult_pos = Vec2f{p1.x - out->dst_dir.x * 22.0f, p1.y - out->dst_dir.y * 22.0f - 10.0f};
 	} else if(routing == ROUTE_BEZIER) {
@@ -331,6 +430,9 @@ internal s32 diagram_hit_test_node(Diagram *d, f32 wx, f32 wy)
 			b32 is_container = (n->kind == NODE_MODULE);
 			if(is_container != want_container) continue;
 			if(wx >= n->x && wx <= n->x + n->w && wy >= n->y && wy <= n->y + n->h) {
+				// NOTE: a lifeline is only solid at its header and along its line, so messages
+				// across its body stay clickable
+				if(node_kind_is_lifeline(n->kind) && wy > n->y + n->header_h && fabsf(wx - (n->x + n->w * 0.5f)) > 7.0f) continue;
 				return i;
 			}
 		}
@@ -387,6 +489,91 @@ internal Rect diagram_bounds(Diagram *d)
 	return Rect{x0, y0, x1, y1};
 }
 
+//- bends
+
+// NOTE: auto layout moves nodes, hand placed bends would point at the old places
+internal void diagram_clear_bends(Diagram *d, b32 only_unpinned)
+{
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		DiagramEdge *e = &d->edges[i];
+		if(!e->alive || !e->waypoint_count) continue;
+		if(only_unpinned && e->src >= 0 && e->dst >= 0 && d->nodes[e->src].pinned && d->nodes[e->dst].pinned) continue;
+		e->waypoint_count = 0;
+	}
+}
+
+//- sequence diagrams
+
+// NOTE: lifelines left to right in their current x order, all heads on one line, and the messages
+// re-spaced top to bottom in their current order (a self message takes a little more room)
+internal void diagram_layout_sequence(Diagram *d, f32 origin_x, f32 origin_y)
+{
+	ScratchArena scratch = ScratchGet();
+	s32 *line = PushArray(scratch.arena, s32, d->node_count + 1);
+	u32  lines = 0;
+	f32  head = 0.0f;
+	for(u32 i = 0; i < d->node_count; ++i) {
+		if(!d->nodes[i].alive || !node_kind_is_lifeline(d->nodes[i].kind)) continue;
+		diagram_measure_node(d, (s32)i);
+		line[lines++] = (s32)i;
+		head = Max(head, d->nodes[i].header_h);
+	}
+	if(lines == 0) { scratch_end(&scratch); return; }
+	for(u32 a = 1; a < lines; ++a) {
+		s32 key = line[a], b = (s32)a - 1;
+		while(b >= 0 && d->nodes[line[b]].x > d->nodes[key].x) { line[b + 1] = line[b]; --b; }
+		line[b + 1] = key;
+	}
+	f32 x = origin_x;
+	for(u32 i = 0; i < lines; ++i) {
+		DiagramNode *n = &d->nodes[line[i]];
+		if(!n->pinned) {
+			n->x = x;
+			n->y = origin_y + (head - n->header_h); // heads share a bottom line
+		}
+		x = n->x + n->w + 72.0f;
+	}
+
+	s32 *msg = PushArray(scratch.arena, s32, d->edge_count + 1);
+	u32  msgs = 0;
+	for(u32 e = 0; e < d->edge_count; ++e) if(d->edges[e].alive && diagram_edge_is_message(d, (s32)e)) msg[msgs++] = (s32)e;
+	for(u32 a = 1; a < msgs; ++a) {
+		s32 key = msg[a], b = (s32)a - 1;
+		while(b >= 0 && d->edges[msg[b]].msg_y > d->edges[key].msg_y) { msg[b + 1] = msg[b]; --b; }
+		msg[b + 1] = key;
+	}
+	f32 y = origin_y + head + 48.0f;
+	for(u32 i = 0; i < msgs; ++i) {
+		DiagramEdge *e = &d->edges[msg[i]];
+		e->msg_y = y;
+		e->waypoint_count = 0;
+		y += (e->src == e->dst) ? 64.0f : 44.0f;
+	}
+	for(u32 i = 0; i < lines; ++i) d->nodes[line[i]].manual_size = false;
+	diagram_fit_lifelines(d);
+	d->dirty = true;
+	++d->version;
+	scratch_end(&scratch);
+}
+
+// NOTE: after a structural layout the lifelines go right of everything else (or at the origin)
+internal void diagram_layout_lifelines_beside(Diagram *d)
+{
+	b32 any = false;
+	f32 x1 = -1e9f, y0 = 1e9f;
+	for(u32 i = 0; i < d->node_count; ++i) {
+		DiagramNode *n = &d->nodes[i];
+		if(!n->alive || diagram_node_hidden(d, (s32)i)) continue;
+		if(node_kind_is_lifeline(n->kind)) { any = true; continue; }
+		if(n->parent >= 0) continue;
+		x1 = Max(x1, n->x + n->w);
+		y0 = Min(y0, n->y);
+	}
+	if(!any) return;
+	if(x1 < -1e8f) diagram_layout_sequence(d, 40.0f, 40.0f);
+	else           diagram_layout_sequence(d, x1 + 160.0f, y0);
+}
+
 //- auto-layout: layered hierarchical (Sugiyama-style)
 
 internal void diagram_layout_layered(Diagram *d, b32 left_to_right)
@@ -403,13 +590,14 @@ internal void diagram_layout_layered(Diagram *d, b32 left_to_right)
 
 	u32 active_count = 0;
 	for(u32 i = 0; i < n; ++i) {
-		if(d->nodes[i].alive && d->nodes[i].kind != NODE_MODULE && !diagram_node_hidden(d, (s32)i)) {
+		if(d->nodes[i].alive && d->nodes[i].kind != NODE_MODULE && !node_kind_is_lifeline(d->nodes[i].kind) && !diagram_node_hidden(d, (s32)i)) {
 			act[i] = true;
 			ord[i] = (f32)(active_count++);
 		}
 	}
 	if(active_count == 0) {
 		scratch_end(&scratch);
+		diagram_layout_lifelines_beside(d);
 		return;
 	}
 
@@ -508,6 +696,8 @@ internal void diagram_layout_layered(Diagram *d, b32 left_to_right)
 	}
 
 	diagram_fit_containers(d);
+	diagram_clear_bends(d, true);
+	diagram_layout_lifelines_beside(d);
 	d->dirty = true;
 	++d->version;
 	d->layout_ms = (f32)((f64)(time_now_ns() - t0) / 1e6);
@@ -527,13 +717,14 @@ internal void diagram_layout_force(Diagram *d, u32 iterations)
 
 	u32 count = 0;
 	for(u32 i = 0; i < n; ++i) {
-		if(d->nodes[i].alive && d->nodes[i].kind != NODE_MODULE && !diagram_node_hidden(d, (s32)i)) {
+		if(d->nodes[i].alive && d->nodes[i].kind != NODE_MODULE && !node_kind_is_lifeline(d->nodes[i].kind) && !diagram_node_hidden(d, (s32)i)) {
 			act[i] = true;
 			++count;
 		}
 	}
 	if(count < 2) {
 		scratch_end(&scratch);
+		diagram_layout_lifelines_beside(d);
 		return;
 	}
 
@@ -590,6 +781,8 @@ internal void diagram_layout_force(Diagram *d, u32 iterations)
 	}
 
 	diagram_fit_containers(d);
+	diagram_clear_bends(d, true);
+	diagram_layout_lifelines_beside(d);
 	d->dirty = true;
 	++d->version;
 	d->layout_ms = (f32)((f64)(time_now_ns() - t0) / 1e6);
@@ -604,9 +797,9 @@ internal void diagram_layout_grid(Diagram *d)
 	diagram_measure_all(d);
 	u32 count = 0;
 	for(u32 i = 0; i < d->node_count; ++i) {
-		if(d->nodes[i].alive && d->nodes[i].kind != NODE_MODULE && !diagram_node_hidden(d, (s32)i)) ++count;
+		if(d->nodes[i].alive && d->nodes[i].kind != NODE_MODULE && !node_kind_is_lifeline(d->nodes[i].kind) && !diagram_node_hidden(d, (s32)i)) ++count;
 	}
-	if(count == 0) return;
+	if(count == 0) { diagram_layout_lifelines_beside(d); return; }
 
 	u32 cols = (u32)ceilf(sqrtf((f32)count * 1.3f));
 	cols = Max(cols, 1u);
@@ -614,7 +807,7 @@ internal void diagram_layout_grid(Diagram *d)
 	u32 col = 0;
 	for(u32 i = 0; i < d->node_count; ++i) {
 		DiagramNode *nd = &d->nodes[i];
-		if(!nd->alive || nd->kind == NODE_MODULE || diagram_node_hidden(d, (s32)i)) continue;
+		if(!nd->alive || nd->kind == NODE_MODULE || node_kind_is_lifeline(nd->kind) || diagram_node_hidden(d, (s32)i)) continue;
 		if(!nd->pinned) {
 			nd->x = x;
 			nd->y = y;
@@ -629,6 +822,8 @@ internal void diagram_layout_grid(Diagram *d)
 		}
 	}
 	diagram_fit_containers(d);
+	diagram_clear_bends(d, true);
+	diagram_layout_lifelines_beside(d);
 	d->dirty = true;
 	++d->version;
 	d->layout_ms = (f32)((f64)(time_now_ns() - t0) / 1e6);

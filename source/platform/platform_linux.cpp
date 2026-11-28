@@ -196,3 +196,14 @@ internal VulkanSurfaceSource linux_window_surface_source(PlatformWindow *window)
 	}
 	return source;
 }
+
+internal void linux_clipboard_set(PlatformWindow *window, const char *data, u64 size)
+{
+	if(LinuxIsWayland(window)) wayland_clipboard_set(window, data, size);
+	else x11_clipboard_set(window, data, size);
+}
+
+internal String8 linux_clipboard_get(PlatformWindow *window, Arena *arena)
+{
+	return LinuxIsWayland(window) ? wayland_clipboard_get(window, arena) : x11_clipboard_get(window, arena);
+}

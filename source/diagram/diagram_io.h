@@ -1,7 +1,7 @@
 #ifndef DIAGRAM_IO_H
 #define DIAGRAM_IO_H
 
-// NOTE: four formats, zero external dependencies:
+// NOTE: formats, zero external dependencies (plus mermaid / plantuml / png, see below):
 //   1. .dit      — binary tagged chunks, microsecond save/load
 //   2. .dit.txt  — human-readable DSL, live in the Source view, git-diffable
 //   3. .svg      — standalone vector SVG matching the active color scheme
@@ -11,11 +11,35 @@ internal b32     diagram_save_binary(Diagram *d, const char *path);
 internal b32     diagram_load_binary(Diagram *d, const char *path);
 
 internal String8 diagram_to_dsl(Arena *arena, Diagram *d);
+internal String8 diagram_selection_to_dsl(Arena *arena, Diagram *d, s32 also_node, u32 *out_nodes);
+internal b32     diagram_append_dsl(Diagram *d, String8 text); // paste: adds, never clears
+internal const char *dsl_skip_ws(const char *p);
+internal const char *dsl_read_quoted(const char *p, char *out, u32 cap);
+internal s32     dsl_match_node_kind(const char *word);
+internal s32     dsl_match_edge_sym(const char *sym);
 internal b32     diagram_from_dsl(Diagram *d, String8 text);
 internal b32     diagram_save_file(Diagram *d, const char *path);
 internal b32     diagram_load_file(Diagram *d, const char *path);
 
 internal b32     diagram_export_svg(Diagram *d, const char *path, const u32 *theme_colors);
+
+//- source links (diagram_links.cpp)
+internal b32     diagram_link_url(Diagram *d, const char *link, char *out, u32 cap);              // browser url, needs repo
+internal b32     diagram_link_local(Diagram *d, const char *link, char *out, u32 cap, u32 *line); // file on disk
+internal void    diagram_link_root(Diagram *d, char *out, u32 cap);
+internal b32     diagram_detect_repo(Diagram *d, const char *dir, char *toplevel, u32 cap);
+internal void    path_make_absolute(const char *path, char *out, u32 cap);
+internal void    path_relative_to(const char *path, const char *root, char *out, u32 cap);
+internal void    path_dirname(const char *path, char *out, u32 cap);
+
+//- png (diagram_png.cpp)
+internal b32     png_write_rgb(const char *path, const u8 *rgb, u32 width, u32 height, u32 ppi);
+
+//- mermaid / plantuml (diagram_interop.cpp)
+internal b32     diagram_import_text(Diagram *d, String8 text, const char *name_hint); // dit / mermaid / plantuml
+internal b32     diagram_import_mermaid(Diagram *d, String8 text);
+internal b32     diagram_import_plantuml(Diagram *d, String8 text);
+internal b32     write_text_file(const char *path, String8 text);
 internal u32     diagram_scan_cpp(Diagram *d, const char *path);
 
 typedef struct DiagramTemplate DiagramTemplate;

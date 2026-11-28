@@ -10,7 +10,9 @@
 #define DIAGRAM_MAX_SECTIONS  8192
 #define DIAGRAM_MAX_MEMBERS   32768
 #define DIAGRAM_MAX_TAGS      64
-#define DIAGRAM_MAX_WAYPOINTS 4
+#define DIAGRAM_MAX_WAYPOINTS 8
+#define DIAGRAM_TEXT_CAP      MiB(4) // doc text heap (node / edge / diagram docs)
+#define DIAGRAM_LINK_SIZE     192
 #define DIAGRAM_UNDO_LEVELS   32
 
 typedef enum NodeKind {
@@ -23,6 +25,8 @@ typedef enum NodeKind {
 	NODE_STORAGE,   // database / ring buffer / arena / queue / cache
 	NODE_STATE,     // FSM state / lifecycle phase
 	NODE_NOTE,      // architecture note / invariant / ADR
+	NODE_LIFELINE,  // sequence diagram participant: header box + dashed lifeline down
+	NODE_ACTOR,     // sequence diagram actor: stick figure + lifeline
 	NODE_KIND_COUNT,
 } NodeKind;
 
@@ -44,6 +48,8 @@ typedef enum EdgeKind {
 	EDGE_ASYNC,       // ~>   dashed, filled triangle
 	EDGE_BIDIR,       // <->  solid, chevrons at both ends
 	EDGE_LINK,        // --   undirected solid line
+	EDGE_MESSAGE,     // ->>  sequence call: solid, filled triangle, horizontal at msg_y
+	EDGE_REPLY,       // -->> sequence return: dashed, open chevron, horizontal at msg_y
 	EDGE_KIND_COUNT,
 } EdgeKind;
 
@@ -114,6 +120,11 @@ struct DiagramNode {
 	char stereotype[48];// optional subtitle/stereotype (e.g. "vulkan 1.3", "lock-free")
 	char tag[32];       // layer/tag name (e.g. "render", "core")
 	char note[128];     // optional inline description/summary
+	char link[DIAGRAM_LINK_SIZE]; // source link: "path/in/repo.c:42" (relative to the repo) or a full url
+
+	// long form documentation, multi-line, lives in Diagram.text (doc_len 0 = none)
+	u32  doc_off;
+	u32  doc_len;
 
 	// transient per-frame metrics for member-level edge anchoring
 	f32  header_h;
@@ -146,6 +157,10 @@ struct DiagramEdge {
 	char  src_mult[16]; // e.g. "1"
 	char  dst_mult[16]; // e.g. "0..*"
 	char  tag[32];
+
+	f32   msg_y;        // sequence messages (EDGE_MESSAGE / EDGE_REPLY / between lifelines): world y
+	u32   doc_off;      // documentation in Diagram.text
+	u32   doc_len;
 };
 
 typedef struct TagState TagState;
@@ -165,6 +180,10 @@ struct DiagramSnapshot {
 	u32          section_count;
 	u32          member_count;
 	u32          next_id;
+	u32          text_size;
+	u32          doc_off;
+	u32          doc_len;
+	char        *text;
 	DiagramNode *nodes;
 	DiagramEdge *edges;
 	NodeSection *sections;
@@ -180,6 +199,18 @@ struct Diagram {
 	u32          version;       // bumped on any structural edit (invalidates caches)
 	u32          next_id;
 	u32          default_routing; // EdgeRouting (default ROUTE_ORTHOGONAL)
+
+	//- documentation & source links
+	u32          doc_off;       // diagram level doc in text
+	u32          doc_len;
+	char         repo[256];     // "https://github.com/user/project" (or a template with {path} {line})
+	char         repo_ref[64];  // branch / tag / commit for repo urls, default "main"
+	char         repo_root[512];// local checkout that node links are relative to ("" = find .git up from the file)
+
+	//- doc text heap: append only, compacted when full. nodes / edges refer to it by offset
+	char        *text;
+	u32          text_size;
+	u32          text_cap;
 
 	DiagramNode *nodes;
 	u32          node_cap;
@@ -225,10 +256,15 @@ internal const char *edge_kind_name(u32 kind);
 internal const char *edge_kind_symbol(u32 kind);
 internal const char *edge_routing_name(u32 routing);
 internal const char *port_side_name(u32 port);
+internal b32         node_kind_is_lifeline(u32 kind);
+internal b32         edge_kind_is_message(u32 kind);
+internal b32         diagram_edge_is_message(Diagram *d, s32 edge_index);
 
 //- lifecycle
 internal void diagram_init(Arena *arena, Diagram *d);
 internal void diagram_clear(Diagram *d);
+internal void diagram_init_scratch(Arena *arena, Diagram *d); // no undo ring
+internal b32  diagram_is_descendant(Diagram *d, s32 node_index, s32 ancestor);
 
 //- mutations
 internal s32  diagram_add_node(Diagram *d, NodeKind kind, const char *name, f32 x, f32 y);
@@ -244,6 +280,15 @@ internal void diagram_set_parent(Diagram *d, s32 child, s32 parent);
 internal void diagram_move_node(Diagram *d, s32 node_index, f32 dx, f32 dy); // moves container children too
 internal s32  diagram_find_node_by_key(Diagram *d, const char *key);
 internal s32  diagram_find_node_by_id(Diagram *d, u32 id);
+
+//- documentation text
+internal String8 diagram_doc(Diagram *d, u32 off, u32 len);
+internal b32     diagram_set_doc(Diagram *d, u32 *off, u32 *len, const char *text, u64 size);
+internal void    diagram_compact_text(Diagram *d);
+
+//- sequence diagrams
+internal void diagram_fit_lifelines(Diagram *d);
+internal f32  diagram_next_message_y(Diagram *d);
 
 //- selection & filtering
 internal void diagram_clear_selection(Diagram *d);

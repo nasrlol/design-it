@@ -56,6 +56,7 @@ typedef enum ViewKind {
 	VIEW_VIEWS,     // catalog of every openable view
 	VIEW_STATUS,    // bottom status bar (itself a view!)
 	VIEW_HELP,      // the user manual (help.txt, baked into the binary)
+	VIEW_DOCS,      // documentation + source link of the selection (or the diagram)
 	VIEW_KIND_COUNT,
 } ViewKind;
 
@@ -137,6 +138,7 @@ typedef enum UIOverlay {
 	UI_OVERLAY_SEARCH,  // '/' and '?' fuzzy search over nodes, members, edges, tags
 	UI_OVERLAY_COMMAND, // ':' command bar with live completion
 	UI_OVERLAY_EDIT,    // inline text edit for inspector / settings / node rename
+	UI_OVERLAY_DOC,     // multi-line documentation editor
 } UIOverlay;
 
 typedef enum EditTargetKind {
@@ -154,6 +156,10 @@ typedef enum EditTargetKind {
 	EDIT_SECTION_TITLE,
 	EDIT_MEMBER_LINE,   // "[vis] name : type [badge]"
 	EDIT_DIAGRAM_TITLE,
+	EDIT_NODE_LINK,     // "path/in/repo.c:42" or a url
+	EDIT_DIAGRAM_REPO,  // repo url (or a template with {path} {line} {ref})
+	EDIT_DIAGRAM_REF,   // branch / tag / commit
+	EDIT_DIAGRAM_ROOT,  // local checkout links resolve against
 } EditTargetKind;
 
 typedef enum CanvasDragMode {
@@ -164,7 +170,55 @@ typedef enum CanvasDragMode {
 	CANVAS_DRAG_CONNECT,
 	CANVAS_DRAG_MARQUEE,
 	CANVAS_DRAG_MINIMAP,
+	CANVAS_DRAG_BEND,     // moving one bend (waypoint) of the selected edge
+	CANVAS_DRAG_MESSAGE,  // moving a sequence message up / down
 } CanvasDragMode;
+
+typedef enum DocTargetKind {
+	DOC_TARGET_DIAGRAM,
+	DOC_TARGET_NODE,
+	DOC_TARGET_EDGE,
+} DocTargetKind;
+
+#define DOC_EDIT_CAP KiB(64)
+
+// NOTE: the multi-line doc editor. text is utf-8, cursor a byte offset
+typedef struct DocEditor DocEditor;
+struct DocEditor {
+	char *text;
+	u32   size;
+	u32   cursor;
+	u32   kind;         // DocTargetKind
+	s32   index;        // node / edge index
+	u32   target_id;    // the node / edge id, so an undo or delete under us is caught
+	f32   scroll;       // first visual line
+	b32   changed;
+	b32   discard_armed; // esc once with changes: the next esc throws them away
+	f32   want_x;        // column kept across up / down
+};
+
+typedef enum PngExportState {
+	PNG_IDLE,
+	PNG_PENDING,  // set by :export x.png, the next frame starts drawing tiles
+	PNG_TILES,    // one tile per frame, read back after the frame is presented
+} PngExportState;
+
+// NOTE: a png larger than the window is drawn as a grid of window sized tiles, one per frame
+typedef struct PngExport PngExport;
+struct PngExport {
+	u32  state;      // PngExportState
+	char path[512];
+	f32  scale;      // device pixels per world unit
+	Rect world;      // what the image shows
+	u32  width, height;
+	u32  tile_w, tile_h; // device pixels, the swapchain size when the export started
+	u32  tiles_x, tiles_y;
+	u32  tile;       // the tile drawn last frame (its pixels arrive after vk_render)
+	b32  drawn;      // a tile was drawn this frame and will be captured
+	u8  *rgb;
+	b32  quit_after; // --export=x.png
+	char result[256];
+};
 
 typedef struct SearchResult SearchResult;
 struct SearchResult {
@@ -216,6 +270,11 @@ struct App {
 	f32            canvas_marquee_x0, canvas_marquee_y0, canvas_marquee_x1, canvas_marquee_y1;
 	f32            canvas_last_wx, canvas_last_wy; // last world mouse pos (for 'a' add node at cursor)
 	b32            canvas_space_held;
+	s32            canvas_drag_edge;  // CANVAS_DRAG_BEND / CANVAS_DRAG_MESSAGE
+	s32            canvas_drag_bend;  // waypoint index
+	f32            canvas_press_wy;   // world y of the press (where a dragged message goes)
+	s32            canvas_hover_marker; // node whose doc marker the mouse is over (tooltip)
+	b32            exporting;         // drawing a png tile: no selection, hover or handles
 	f32            canvas_press_x, canvas_press_y; // where the last canvas button press started
 	u32            canvas_cursor;
 
@@ -228,7 +287,7 @@ struct App {
 	//- overlays
 	UIOverlay      overlay;
 	b32            overlay_opened;
-	char           input[160];
+	char           input[512];
 	u32            input_size;
 	b32            search_backward;
 	char           last_search[64];
@@ -240,6 +299,14 @@ struct App {
 	s32            edit_index;  // node / edge / section / member / setting index
 	b32            edit_inline; // drawn inside the floating inspector's row instead of the modal box
 	b32            edit_drawn;  // the card drew the inline field this frame (else draw_overlay falls back)
+
+	//- documentation editor, clipboard, png export
+	DocEditor      doc;
+	char          *clip;           // the yank register (DSL text), malloc'd
+	u64            clip_size;
+	u64            clip_system_hash; // hash of what we last put on the system clipboard
+	Diagram       *clip_diagram;   // scratch diagram for pasting mermaid / plantuml text
+	PngExport      png;
 
 	//- floating inspector: the Inspector's rows in a small card next to the selection on the canvas.
 	// card_view is never in the layout, it only owns a cursor and a scroll.
@@ -288,6 +355,10 @@ internal void canvas_pan_to_node(App *app, View *view, s32 node_index);
 internal void start_edit(App *app, EditTargetKind kind, s32 index, const char *initial);
 internal b32  card_place(App *app, PlatformInput *input, s32 view_index, View *view, Rect rect);
 internal void card_draw(App *app, PlatformInput *input, s32 panel, Rect canvas, b32 owns_mouse);
+internal void doc_edit_open(App *app, DocTargetKind kind, s32 index);
+internal void app_open_link(App *app, s32 node, b32 online);
+internal void png_export_begin(App *app, const char *path, f32 scale);
+internal void png_export_collect(App *app); // after vk_render: takes the tile the renderer read back
 
 #define CARD_EDGE_BIT 0x80000000u
 

@@ -1,7 +1,7 @@
 #ifndef DIAGRAM_LAYOUT_H
 #define DIAGRAM_LAYOUT_H
 
-#define EDGE_PATH_MAX_POINTS 12
+#define EDGE_PATH_MAX_POINTS 32
 
 typedef struct EdgePath EdgePath;
 struct EdgePath {
@@ -39,6 +39,8 @@ internal Rect diagram_bounds(Diagram *d);
 internal void diagram_layout_layered(Diagram *d, b32 left_to_right);
 internal void diagram_layout_force(Diagram *d, u32 iterations);
 internal void diagram_layout_grid(Diagram *d);
+internal void diagram_layout_sequence(Diagram *d, f32 origin_x, f32 origin_y); // lifelines in a row, messages evenly spaced
+internal void diagram_clear_bends(Diagram *d, b32 only_unpinned);
 internal void diagram_align_selected(Diagram *d, AlignMode mode);
 
 #endif // DIAGRAM_LAYOUT_H

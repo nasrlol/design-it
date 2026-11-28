@@ -2,7 +2,7 @@
 #if PLATFORM_LINUX
 internal void linux_sig_handler(int signal)
 {
-	u64 COUNT = 4096;
+	const u64 COUNT = 4096;
 	void *buffer[COUNT] = {0};
 	int size = backtrace(buffer, COUNT);
 	for(int index = 0; index < size; ++index) {

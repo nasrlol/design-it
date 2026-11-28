@@ -58,6 +58,18 @@ struct WaylandState {
 	f32                    drag_x;
 	f32                    drag_y;
 
+	//- clipboard (wl_data_device selection)
+	struct wl_data_offer  *pending_offer_text_offer; // pending_offer had a text mime
+	b32                    pending_offer_text;
+	struct wl_data_offer  *selection_offer;    // what the compositor says is on the clipboard now
+	b32                    selection_offer_text;
+	char                   selection_mime[48];
+	struct wl_data_source *clip_source;        // our own selection, while we own it
+	char                  *clip_data;          // malloc'd, what we serve on send
+	u64                    clip_size;
+	b32                    clip_pending;       // set by platform_clipboard_set, applied by the pump
+	u32                    input_serial;       // last key / button serial, set_selection needs one
+
 	// key repeat, wayland leaves it to the client
 	s32 repeat_rate;     // per second, 0 = off
 	s32 repeat_delay_ms;
@@ -89,5 +101,7 @@ internal void wayland_window_request_frame(PlatformWindow *window); // call righ
 internal void wayland_window_cancel_frame(PlatformWindow *window);  // the present didn't happen
 internal b32  wayland_window_frame_ready(PlatformWindow *window);
 internal void wayland_window_set_cursor(PlatformWindow *window, PlatformCursor cursor);
+internal void    wayland_clipboard_set(PlatformWindow *window, const char *data, u64 size);
+internal String8 wayland_clipboard_get(PlatformWindow *window, Arena *arena);
 
 #endif // PLATFORM_LINUX_WAYLAND_H

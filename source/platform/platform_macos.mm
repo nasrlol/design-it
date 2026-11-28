@@ -679,3 +679,33 @@ extern "C" void macos_window_close(PlatformWindow *window)
 		mac_view   = nil;
 	}
 }
+
+//- clipboard
+
+extern "C" void macos_clipboard_set(const char *data, u64 size)
+{
+	@autoreleasepool {
+		NSString *text = [[NSString alloc] initWithBytes:data length:(NSUInteger)size encoding:NSUTF8StringEncoding];
+		if(!text) return;
+		NSPasteboard *board = [NSPasteboard generalPasteboard];
+		[board clearContents];
+		[board setString:text forType:NSPasteboardTypeString];
+	}
+}
+
+extern "C" u64 macos_clipboard_get(char *out, u64 cap)
+{
+	if(cap == 0) return 0;
+	out[0] = 0;
+	@autoreleasepool {
+		NSString *text = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+		if(!text) return 0;
+		const char *utf8 = [text UTF8String];
+		if(!utf8) return 0;
+		u64 n = strlen(utf8);
+		if(n > cap - 1) n = cap - 1;
+		memcpy(out, utf8, n);
+		out[n] = 0;
+		return n;
+	}
+}

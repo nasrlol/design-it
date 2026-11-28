@@ -38,6 +38,8 @@ internal b32                 linux_window_is_layer(PlatformWindow *window);
 internal b32                 linux_window_suspended(PlatformWindow *window);
 internal f32                 linux_window_ui_scale(PlatformWindow *window);
 internal VulkanSurfaceSource linux_window_surface_source(PlatformWindow *window);
+internal void                linux_clipboard_set(PlatformWindow *window, const char *data, u64 size);
+internal String8             linux_clipboard_get(PlatformWindow *window, Arena *arena);
 
 #define PlatformWindowOpen(arena, params)                                linux_window_open(arena, params)
 #define PlatformWindowPump(window, input, timeout_ns, fds, count, ready) linux_window_pump(window, input, timeout_ns, fds, count, ready)
@@ -56,6 +58,8 @@ internal VulkanSurfaceSource linux_window_surface_source(PlatformWindow *window)
 #define PlatformWindowSuspended(window)                                  linux_window_suspended(window)
 #define PlatformWindowUiScale(window)                                    linux_window_ui_scale(window)
 #define PlatformWindowSurfaceSource(window)                              linux_window_surface_source(window)
+#define PlatformClipboardSet(window, data, size)                         linux_clipboard_set(window, data, size)
+#define PlatformClipboardGet(window, arena)                              linux_clipboard_get(window, arena)
 #define PlatformWindowSetRefresh(window, proc, user)                     ((window)->refresh = (proc), (window)->refresh_user = (user))
 
 #endif // PLATFORM_LINUX_H

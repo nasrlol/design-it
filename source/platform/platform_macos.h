@@ -50,6 +50,8 @@ void macos_window_begin_move(PlatformWindow *window);
 void macos_window_toggle_maximized(PlatformWindow *window);
 void macos_window_set_cursor(PlatformWindow *window, u32 cursor);
 void macos_show_error(const char *title, const char *message);
+void macos_clipboard_set(const char *data, u64 size);
+u64  macos_clipboard_get(char *out, u64 cap); // bytes written (cap - 1 at most, zero terminated)
 }
 
 #ifndef PLATFORM_MACOS_IMPLEMENTATION
@@ -85,6 +87,15 @@ internal void macos_window_request_frame(PlatformWindow *window)
 	window->mac.last_frame_done_ns = now;
 }
 
+internal String8 macos_clipboard_get_arena(Arena *arena)
+{
+	u64  cap = MiB(1);
+	char *out = PushArray(arena, char, cap);
+	u64  n   = macos_clipboard_get(out, cap);
+	return ToString8Size((u8 *)out, n);
+}
+#define PlatformClipboardSet(window, data, size)                         ((void)(window), macos_clipboard_set(data, size))
+#define PlatformClipboardGet(window, arena)                              ((void)(window), macos_clipboard_get_arena(arena))
 #define PlatformWindowOpen(arena, params)                                macos_window_open_arena(arena, params)
 #define PlatformWindowPump(window, input, timeout_ns, fds, count, ready) macos_window_pump(window, input, timeout_ns, fds, count, ready)
 #define PlatformWindowLastFrameDone(window)                              ((window)->mac.last_frame_done_ns)
