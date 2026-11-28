@@ -121,7 +121,8 @@ fi
 
 if [ "$DEBUG" -eq 0 ]; then
 	echo "shared libraries the binary needs (all part of a normal linux desktop):"
-	ldd "${BUILD_DIR}/${TARGET}" | awk '{print "  " $1}' | grep -v "linux-vdso\|ld-linux"
+	# NOTE: ldd can't read a cross compiled binary (scripts/release.sh), that's no failure
+	ldd "${BUILD_DIR}/${TARGET}" 2>/dev/null | awk '{print "  " $1}' | grep -v "linux-vdso\|ld-linux" || true
 fi
 
 echo "==== BUILD SUCCESS ===="
