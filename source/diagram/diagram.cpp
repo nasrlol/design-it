@@ -2,10 +2,29 @@
 
 global_variable const char *diagram_node_kind_names[NODE_KIND_COUNT] = {
 	"struct", "class", "interface", "enum", "module", "system", "storage", "state", "note", "lifeline", "actor",
+	"shape", "point", "sketch", "entity",
 };
 
 global_variable const char *diagram_node_kind_badges[NODE_KIND_COUNT] = {
 	"STRUCT", "CLASS", "IFACE", "ENUM", "MODULE", "SYSTEM", "STORE", "STATE", "NOTE", "PART", "ACTOR",
+	"", "", "", "ENTITY",
+};
+
+global_variable const char *diagram_node_shape_names[SHAPE_COUNT] = {
+	"rect", "rounded", "ellipse", "circle", "diamond", "hexagon", "parallelogram", "cylinder", "text",
+};
+
+global_variable const char *diagram_text_align_names[TEXT_ALIGN_COUNT] = {
+	"auto", "left", "center", "right",
+};
+
+global_variable const char *diagram_edge_head_names[EDGE_HEAD_COUNT] = {
+	"default", "none", "arrow", "filled", "triangle", "diamond", "odiamond", "circle", "dot",
+	"one", "only-one", "zero-one", "many", "one-many", "zero-many",
+};
+
+global_variable const char *diagram_line_style_names[LINE_STYLE_COUNT] = {
+	"default", "solid", "dashed", "dotted",
 };
 
 global_variable const char *diagram_border_style_names[BORDER_STYLE_COUNT] = {
@@ -37,6 +56,62 @@ internal const char *edge_routing_name(u32 routing) { return routing < ROUTE_COU
 internal const char *port_side_name(u32 port) { return port < PORT_COUNT ? diagram_port_side_names[port] : "?"; }
 internal b32 node_kind_is_lifeline(u32 kind) { return kind == NODE_LIFELINE || kind == NODE_ACTOR; }
 internal b32 edge_kind_is_message(u32 kind) { return kind == EDGE_MESSAGE || kind == EDGE_REPLY; }
+internal b32 node_kind_is_drawing(u32 kind) { return kind == NODE_SHAPE || kind == NODE_POINT || kind == NODE_SKETCH; }
+internal const char *node_shape_name(u32 shape) { return shape < SHAPE_COUNT ? diagram_node_shape_names[shape] : "?"; }
+internal const char *text_align_name(u32 align) { return align < TEXT_ALIGN_COUNT ? diagram_text_align_names[align] : "?"; }
+internal const char *edge_head_name(u32 head) { return head < EDGE_HEAD_COUNT ? diagram_edge_head_names[head] : "?"; }
+internal const char *line_style_name(u32 style) { return style < LINE_STYLE_COUNT ? diagram_line_style_names[style] : "?"; }
+
+internal s32 node_shape_parse(const char *name)
+{
+	for(u32 i = 0; i < SHAPE_COUNT; ++i) if(!strcasecmp(name, diagram_node_shape_names[i])) return (s32)i;
+	if(!strcasecmp(name, "box") || !strcasecmp(name, "rectangle")) return SHAPE_RECT;
+	if(!strcasecmp(name, "oval")) return SHAPE_ELLIPSE;
+	if(!strcasecmp(name, "decision") || !strcasecmp(name, "rhombus")) return SHAPE_DIAMOND;
+	if(!strcasecmp(name, "database") || !strcasecmp(name, "db")) return SHAPE_CYLINDER;
+	if(!strcasecmp(name, "label")) return SHAPE_TEXT;
+	return -1;
+}
+
+// NOTE: names, plus the mermaid er spellings ("||", "o{", "|{", "o|" ... read from either side)
+internal s32 edge_head_parse(const char *name)
+{
+	for(u32 i = 0; i < EDGE_HEAD_COUNT; ++i) if(!strcasecmp(name, diagram_edge_head_names[i])) return (s32)i;
+	struct { const char *alias; u32 head; } aliases[] = {
+		{"||", HEAD_ONLY_ONE}, {"|", HEAD_ONE}, {"1", HEAD_ONLY_ONE},
+		{"o|", HEAD_ZERO_ONE}, {"|o", HEAD_ZERO_ONE}, {"0..1", HEAD_ZERO_ONE},
+		{"o{", HEAD_ZERO_MANY}, {"}o", HEAD_ZERO_MANY}, {"0..*", HEAD_ZERO_MANY}, {"*", HEAD_ZERO_MANY},
+		{"|{", HEAD_ONE_MANY}, {"}|", HEAD_ONE_MANY}, {"1..*", HEAD_ONE_MANY},
+		{"{", HEAD_MANY}, {"}", HEAD_MANY}, {"crow", HEAD_MANY},
+		{"open", HEAD_ARROW}, {"chevron", HEAD_ARROW}, {"solid", HEAD_FILLED}, {"hollow", HEAD_TRIANGLE},
+	};
+	for(u32 i = 0; i < ArrayCount(aliases); ++i) if(!strcmp(name, aliases[i].alias)) return (s32)aliases[i].head;
+	return -1;
+}
+
+internal EdgeStyle edge_style(DiagramEdge *e)
+{
+	EdgeStyle s = {HEAD_NONE, HEAD_ARROW, LINE_SOLID, 1.35f};
+	switch(e->kind) {
+		case EDGE_ASSOCIATION: break;
+		case EDGE_DEPENDENCY:  s.line = LINE_DASHED; break;
+		case EDGE_INHERITANCE: s.dst_head = HEAD_TRIANGLE; break;
+		case EDGE_IMPLEMENTS:  s.dst_head = HEAD_TRIANGLE; s.line = LINE_DASHED; break;
+		case EDGE_COMPOSITION: s.src_head = HEAD_DIAMOND; break;
+		case EDGE_AGGREGATION: s.src_head = HEAD_ODIAMOND; break;
+		case EDGE_DATAFLOW:    s.dst_head = HEAD_FILLED; s.width = 2.2f; break;
+		case EDGE_ASYNC:       s.dst_head = HEAD_FILLED; s.line = LINE_DASHED; break;
+		case EDGE_BIDIR:       s.src_head = HEAD_ARROW; break;
+		case EDGE_LINK:        s.dst_head = HEAD_NONE; break;
+		case EDGE_MESSAGE:     s.dst_head = HEAD_FILLED; break;
+		case EDGE_REPLY:       s.line = LINE_DASHED; break;
+	}
+	if(e->src_head && e->src_head < EDGE_HEAD_COUNT) s.src_head = e->src_head;
+	if(e->dst_head && e->dst_head < EDGE_HEAD_COUNT) s.dst_head = e->dst_head;
+	if(e->line_style && e->line_style < LINE_STYLE_COUNT) s.line = e->line_style;
+	if(e->width > 0.0f) s.width = e->width;
+	return s;
+}
 
 // NOTE: an edge is drawn as a sequence message (horizontal at msg_y) when it is a message kind, or
 // when it runs between two lifelines (an async ~> between participants is a message too)
@@ -63,7 +138,7 @@ internal void diagram_make_key(Diagram *d, char *out, u32 out_size, const char *
 	}
 	while(n > 0 && base[n - 1] == '_') --n;
 	base[n] = 0;
-	if(n == 0) snprintf(base, sizeof(base), "node");
+	if(n == 0) snprintf(base, sizeof(base), "n");
 	if(diagram_find_node_by_key(d, base) < 0) {
 		snprintf(out, out_size, "%s", base);
 	} else {
@@ -87,6 +162,8 @@ internal void diagram_init(Arena *arena, Diagram *d)
 	d->members         = PushArrayZero(arena, NodeMember, d->member_cap);
 	d->text_cap        = DIAGRAM_TEXT_CAP;
 	d->text            = PushArrayZero(arena, char, d->text_cap);
+	d->end_slot        = PushArrayZero(arena, f32, d->edge_cap * 2);
+	d->slot_epoch      = 0xFFFFFFFFu;
 	d->next_id         = 1;
 	d->default_routing = ROUTE_ORTHOGONAL;
 	d->focus_hops      = 1;
@@ -111,6 +188,8 @@ internal void diagram_init_scratch(Arena *arena, Diagram *d)
 	d->members         = PushArrayZero(arena, NodeMember, d->member_cap);
 	d->text_cap        = DIAGRAM_TEXT_CAP;
 	d->text            = PushArrayZero(arena, char, d->text_cap);
+	d->end_slot        = PushArrayZero(arena, f32, d->edge_cap * 2);
+	d->slot_epoch      = 0xFFFFFFFFu;
 	d->next_id         = 1;
 	d->default_routing = ROUTE_ORTHOGONAL;
 	d->focus_hops      = 1;
@@ -194,9 +273,12 @@ internal s32 diagram_add_node(Diagram *d, NodeKind kind, const char *name, f32 x
 	n->y             = y;
 	n->w             = (kind == NODE_MODULE) ? 320.0f : ((kind == NODE_STATE || node_kind_is_lifeline(kind)) ? 160.0f : 220.0f);
 	n->h             = (kind == NODE_MODULE) ? 220.0f : (node_kind_is_lifeline(kind) ? 320.0f : 64.0f);
+	if(kind == NODE_SHAPE)  { n->w = 140.0f; n->h = 70.0f; }
+	if(kind == NODE_POINT)  { n->w = 10.0f;  n->h = 10.0f; }
+	if(kind == NODE_SKETCH) { n->w = 100.0f; n->h = 100.0f; n->manual_size = true; }
 	n->first_section = -1;
 	n->last_section  = -1;
-	snprintf(n->name, sizeof(n->name), "%s", (name && name[0]) ? name : node_kind_name(kind));
+	snprintf(n->name, sizeof(n->name), "%s", (name && name[0]) ? name : (kind == NODE_POINT || kind == NODE_SKETCH) ? "" : node_kind_name(kind));
 	diagram_make_key(d, n->key, sizeof(n->key), n->name, n->id);
 	++d->live_nodes;
 	d->dirty = true;
@@ -336,6 +418,16 @@ internal void diagram_delete_edge(Diagram *d, s32 edge_index)
 	if(d->live_edges > 0) --d->live_edges;
 	d->dirty = true;
 	++d->version;
+	diagram_prune_point(d, d->edges[edge_index].src);
+	diagram_prune_point(d, d->edges[edge_index].dst);
+}
+
+// NOTE: a point only exists as the loose end of a line: once no line uses it, it goes
+internal void diagram_prune_point(Diagram *d, s32 p)
+{
+	if(p < 0 || p >= (s32)d->node_count || !d->nodes[p].alive || d->nodes[p].kind != NODE_POINT) return;
+	for(u32 i = 0; i < d->edge_count; ++i) if(d->edges[i].alive && (d->edges[i].src == p || d->edges[i].dst == p)) return;
+	diagram_delete_node(d, p);
 }
 
 internal void diagram_delete_node(Diagram *d, s32 node_index)
@@ -389,6 +481,15 @@ internal s32 diagram_duplicate_node(Diagram *d, s32 node_index, f32 dx, f32 dy)
 	MemCpy(dst->tag, src.tag, sizeof(dst->tag));
 	MemCpy(dst->note, src.note, sizeof(dst->note));
 	MemCpy(dst->link, src.link, sizeof(dst->link));
+	dst->shape        = src.shape;
+	dst->fill         = src.fill;
+	dst->text_color   = src.text_color;
+	dst->font_size    = src.font_size;
+	dst->text_align   = src.text_align;
+	dst->border_width = src.border_width;
+	dst->radius       = src.radius;
+	dst->sketch_off   = src.sketch_off; // the heap is append only, sharing the points is fine
+	dst->sketch_len   = src.sketch_len;
 	dst->doc_off      = 0;
 	dst->doc_len      = 0;
 	if(src.doc_len) {
@@ -495,8 +596,9 @@ internal void diagram_compact_text(Diagram *d)
 	if((len) && (u64)(off) + (len) <= d->text_size && size + (len) <= d->text_cap) { MemCpy(fresh + size, d->text + (off), (len)); (off) = size; size += (len); } else { (off) = 0; (len) = 0; }
 	DIAGRAM_MOVE_DOC(d->doc_off, d->doc_len);
 	for(u32 i = 0; i < d->node_count; ++i) {
-		if(!d->nodes[i].alive) { d->nodes[i].doc_off = d->nodes[i].doc_len = 0; continue; }
+		if(!d->nodes[i].alive) { d->nodes[i].doc_off = d->nodes[i].doc_len = d->nodes[i].sketch_off = d->nodes[i].sketch_len = 0; continue; }
 		DIAGRAM_MOVE_DOC(d->nodes[i].doc_off, d->nodes[i].doc_len);
+		DIAGRAM_MOVE_DOC(d->nodes[i].sketch_off, d->nodes[i].sketch_len);
 	}
 	for(u32 i = 0; i < d->edge_count; ++i) {
 		if(!d->edges[i].alive) { d->edges[i].doc_off = d->edges[i].doc_len = 0; continue; }
@@ -701,6 +803,50 @@ internal void diagram_measure_node(Diagram *d, s32 node_index)
 {
 	if(node_index < 0 || node_index >= (s32)d->node_count || !d->nodes[node_index].alive) return;
 	DiagramNode *n = &d->nodes[node_index];
+
+	if(n->kind == NODE_POINT) {
+		n->header_h = 0.0f;
+		n->w = n->h = n->min_w = n->min_h = 10.0f;
+		return;
+	}
+	if(n->kind == NODE_SKETCH) {
+		n->header_h = 0.0f;
+		n->min_w = n->min_h = 4.0f;
+		n->w = Max(n->w, 4.0f);
+		n->h = Max(n->h, 4.0f);
+		return;
+	}
+	if(n->kind == NODE_SHAPE) {
+		// NOTE: an estimate (no fonts down here): the text wraps at ~240 units, then the box grows
+		// so the text fits inside the shape (an ellipse needs ~1.4x its text box, a diamond 2x)
+		n->header_h = 0.0f;
+		f32 fs    = n->font_size > 0.0f ? n->font_size : 13.0f;
+		f32 cw    = fs * 0.70f; // bold text, generous: hinting at small zooms makes text a bit wider
+		f32 lh    = fs * 1.35f;
+		f32 wrap  = (n->shape == SHAPE_TEXT) ? 320.0f : 220.0f;
+		f32 tw    = (f32)strlen(n->name) * cw;
+		f32 nw    = (f32)strlen(n->note) * cw * 0.85f;
+		f32 inner_w = Max(Min(Max(tw, nw), wrap), 24.0f);
+		f32 lines = Max(ceilf(tw / wrap), 1.0f) + (n->note[0] ? ceilf(nw / wrap) * 0.85f : 0.0f);
+		f32 inner_h = lines * lh;
+		f32 fx = 1.0f, fy = 1.0f, px = 34.0f, py = 18.0f;
+		switch(n->shape) {
+			case SHAPE_ELLIPSE: case SHAPE_CIRCLE: fx = fy = 1.42f; break;
+			case SHAPE_DIAMOND:       fx = 1.7f; fy = 1.9f; break;
+			case SHAPE_HEXAGON:       fx = 1.35f; break;
+			case SHAPE_PARALLELOGRAM: fx = 1.35f; break;
+			case SHAPE_CYLINDER:      py = 34.0f; break;
+			case SHAPE_TEXT:          px = 8.0f; py = 6.0f; break;
+		}
+		f32 w = (inner_w + px) * fx, h = (inner_h + py) * fy;
+		if(n->shape != SHAPE_TEXT) { w = Max(w, 100.0f); h = Max(h, 50.0f); }
+		if(n->shape == SHAPE_CIRCLE) w = h = Max(w, h);
+		n->min_w = 16.0f;
+		n->min_h = 12.0f;
+		if(!n->manual_size) { n->w = w; n->h = h; }
+		if(n->shape == SHAPE_CIRCLE) n->w = n->h = Max(n->w, n->h);
+		return;
+	}
 
 	f32 header_h = n->stereotype[0] ? 44.0f : 32.0f;
 	if(n->kind == NODE_MODULE) header_h = 30.0f;

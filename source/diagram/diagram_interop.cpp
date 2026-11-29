@@ -375,13 +375,15 @@ internal const char *mm_flow_node(Importer *ix, const char *p, s32 *out)
 	while(*p && (ix_ident_char(*p) || *p == '.' || (*p == '-' && ix_ident_char(p[1]) && n > 0 && p[1] != '-'))) { if(n + 1 < sizeof(id)) id[n++] = *p; ++p; }
 	id[n] = 0;
 	if(!n) return p;
-	NodeKind kind = NODE_SYSTEM;
+	NodeKind kind = NODE_SHAPE;
 	char label[96] = {};
-	struct { const char *open, *close; NodeKind kind; } shapes[] = {
-		{"([", "])", NODE_STATE}, {"[[", "]]", NODE_MODULE}, {"[(", ")]", NODE_STORAGE}, {"((", "))", NODE_STATE},
-		{"{{", "}}", NODE_SYSTEM}, {"[/", "/]", NODE_INTERFACE}, {"[\\", "\\]", NODE_INTERFACE}, {"[/", "\\]", NODE_INTERFACE},
-		{"(", ")", NODE_STATE}, {"[", "]", NODE_SYSTEM}, {"{", "}", NODE_STATE}, {">", "]", NODE_NOTE},
+	// NOTE: flowcharts come in as plain shapes, each mermaid bracket as the shape it draws
+	struct { const char *open, *close; u32 shape; } shapes[] = {
+		{"([", "])", SHAPE_ELLIPSE}, {"[[", "]]", SHAPE_RECT}, {"[(", ")]", SHAPE_CYLINDER}, {"((", "))", SHAPE_CIRCLE},
+		{"{{", "}}", SHAPE_HEXAGON}, {"[/", "/]", SHAPE_PARALLELOGRAM}, {"[\\", "\\]", SHAPE_PARALLELOGRAM}, {"[/", "\\]", SHAPE_PARALLELOGRAM},
+		{"(", ")", SHAPE_ROUNDED}, {"[", "]", SHAPE_RECT}, {"{", "}", SHAPE_DIAMOND}, {">", "]", SHAPE_RECT},
 	};
+	u32 shape = SHAPE_RECT;
 	b32 has_shape = false;
 	for(u32 s = 0; s < ArrayCount(shapes); ++s) {
 		u64 ol = strlen(shapes[s].open);
@@ -399,20 +401,16 @@ internal const char *mm_flow_node(Importer *ix, const char *p, s32 *out)
 		MemCpy(label, body, ll);
 		label[ll] = 0;
 		ix_unquote(label);
-		kind      = shapes[s].kind == NODE_MODULE ? NODE_SYSTEM : shapes[s].kind;
+		shape     = shapes[s].shape;
 		p         = end + strlen(shapes[s].close);
 		has_shape = true;
-		if(shapes[s].open[0] == '{' && shapes[s].open[1] != '{') {
-			// a decision: keep it visible as such
-			s32 node = ix_node(ix, id, label, kind, true);
-			if(node >= 0) snprintf(ix->d->nodes[node].stereotype, sizeof(ix->d->nodes[node].stereotype), "decision");
-			*out = node;
-			if(!strncmp(p, ":::", 3)) { p += 3; while(ix_ident_char(*p)) ++p; }
-			return p;
-		}
 		break;
 	}
 	*out = ix_node(ix, id, has_shape ? label : NULL, kind, has_shape);
+	if(*out >= 0 && has_shape && ix->d->nodes[*out].kind == NODE_SHAPE) {
+		ix->d->nodes[*out].shape = shape;
+		diagram_measure_node(ix->d, *out);
+	}
 	if(!strncmp(p, ":::", 3)) { p += 3; while(ix_ident_char(*p) || *p == '-') ++p; }
 	return p;
 }
@@ -1038,7 +1036,7 @@ internal void mm_import_er(Importer *ix, IxLines *lines, u32 first)
 		char a[64] = {};
 		const char *q = er_read_name(p, a, sizeof(a));
 		q = ix_skip_ws(q);
-		if(*q == '{') { body = ix_node(ix, a, NULL, NODE_STRUCT, true); continue; }
+		if(*q == '{') { body = ix_node(ix, a, NULL, NODE_ENTITY, true); continue; }
 		// A ||--o{ B : label
 		if(strlen(q) >= 6 && (q[2] == '-' || q[2] == '.')) {
 			char lc[3] = {q[0], q[1], 0}, rc[3] = {};
@@ -1051,12 +1049,16 @@ internal void mm_import_er(Importer *ix, IxLines *lines, u32 first)
 			r = er_read_name(r, b, sizeof(b));
 			r = ix_skip_ws(r);
 			if(*r == ':') { snprintf(label, sizeof(label), "%s", r + 1); ix_unquote(label); }
-			s32 na = ix_node(ix, a, NULL, NODE_STRUCT, false);
-			s32 nb = ix_node(ix, b, NULL, NODE_STRUCT, false);
-			s32 e  = diagram_add_edge(d, na, nb, q[2] == '.' ? EDGE_DEPENDENCY : EDGE_ASSOCIATION, label);
+			s32 na = ix_node(ix, a, NULL, NODE_ENTITY, false);
+			s32 nb = ix_node(ix, b, NULL, NODE_ENTITY, false);
+			// NOTE: real crow's feet: a plain line with the cardinality drawn at each end
+			s32 e  = diagram_add_edge(d, na, nb, EDGE_LINK, label);
 			if(e >= 0) {
-				snprintf(d->edges[e].src_mult, sizeof(d->edges[e].src_mult), "%s", er_card(lc, true));
-				snprintf(d->edges[e].dst_mult, sizeof(d->edges[e].dst_mult), "%s", er_card(rc, false));
+				d->edges[e].src_head   = dsl_er_head(lc, true);
+				d->edges[e].dst_head   = dsl_er_head(rc, false);
+				d->edges[e].line_style = q[2] == '.' ? LINE_DASHED : LINE_DEFAULT;
+				if(!d->edges[e].src_head) snprintf(d->edges[e].src_mult, sizeof(d->edges[e].src_mult), "%s", er_card(lc, true));
+				if(!d->edges[e].dst_head) snprintf(d->edges[e].dst_mult, sizeof(d->edges[e].dst_mult), "%s", er_card(rc, false));
 			}
 			continue;
 		}
@@ -1493,6 +1495,7 @@ typedef enum MermaidStyle {
 	MERMAID_CLASS,
 	MERMAID_FLOWCHART,
 	MERMAID_SEQUENCE,
+	MERMAID_ER,
 } MermaidStyle;
 
 internal b32 diagram_has_lifelines(Diagram *d)
@@ -1524,6 +1527,19 @@ internal void mm_emit_flow_nodes(StrBuf *b, Diagram *d, s32 parent, u32 depth)
 		if(n->kind == NODE_NOTE)      { open = ">\""; close = "\"]"; }
 		if(n->kind == NODE_INTERFACE) { open = "[/\""; close = "\"/]"; }
 		if(n->kind == NODE_STATE && !strcmp(n->stereotype, "decision")) { open = "{\""; close = "\"}"; }
+		if(n->kind == NODE_POINT || n->kind == NODE_SKETCH) continue;
+		if(n->kind == NODE_SHAPE) {
+			switch(n->shape) {
+				case SHAPE_ROUNDED:       open = "(\"";  close = "\")";  break;
+				case SHAPE_ELLIPSE:       open = "([\""; close = "\"])"; break;
+				case SHAPE_CIRCLE:        open = "((\""; close = "\"))"; break;
+				case SHAPE_DIAMOND:       open = "{\"";  close = "\"}";  break;
+				case SHAPE_HEXAGON:       open = "{{\""; close = "\"}}"; break;
+				case SHAPE_PARALLELOGRAM: open = "[/\""; close = "\"/]"; break;
+				case SHAPE_CYLINDER:      open = "[(\""; close = "\")]"; break;
+				default:                  open = "[\"";  close = "\"]";  break;
+			}
+		}
 		ix_emit_id(b, n->key);
 		strbuf_fmt(b, "%s", open);
 		ix_emit_text(b, n->name, true);
@@ -1539,7 +1555,9 @@ internal String8 diagram_export_mermaid(Arena *arena, Diagram *d, MermaidStyle s
 	if(style == MERMAID_AUTO) {
 		b32 sections = false;
 		for(u32 i = 0; i < d->node_count; ++i) if(d->nodes[i].alive && d->nodes[i].first_section >= 0) sections = true;
-		style = diagram_has_lifelines(d) ? MERMAID_SEQUENCE : (sections ? MERMAID_CLASS : MERMAID_FLOWCHART);
+		b32 er = false;
+		for(u32 i = 0; i < d->node_count; ++i) if(d->nodes[i].alive && d->nodes[i].kind == NODE_ENTITY) er = true;
+		style = diagram_has_lifelines(d) ? MERMAID_SEQUENCE : (er ? MERMAID_ER : (sections ? MERMAID_CLASS : MERMAID_FLOWCHART));
 	}
 	strbuf_fmt(&b, "---\ntitle: %s\n---\n", d->title);
 	ix_emit_doc_comment(&b, d, d->doc_off, d->doc_len, "%%", "");
@@ -1570,6 +1588,53 @@ internal String8 diagram_export_mermaid(Arena *arena, Diagram *d, MermaidStyle s
 			strbuf_fmt(&b, ": ");
 			ix_emit_text(&b, e->label, true);
 			strbuf_fmt(&b, "\n");
+		}
+		return ToString8Size((u8 *)b.data, b.size);
+	}
+
+	if(style == MERMAID_ER) {
+		// NOTE: entities with their attribute rows, lines with their crow's feet (one and only one
+		// where an end has none: mermaid needs both)
+		strbuf_fmt(&b, "erDiagram\n");
+		for(u32 i = 0; i < d->node_count; ++i) {
+			DiagramNode *n = &d->nodes[i];
+			if(!n->alive || node_kind_is_drawing(n->kind) || n->kind == NODE_MODULE) continue;
+			u32 rows = 0;
+			for(s32 sc = n->first_section; sc >= 0; sc = d->sections[sc].next) rows += d->sections[sc].member_count;
+			if(!rows) continue; // an entity without attributes appears through its relationships
+			strbuf_fmt(&b, "    ");
+			ix_emit_id(&b, n->key);
+			strbuf_fmt(&b, " {\n");
+			for(s32 sc = n->first_section; sc >= 0; sc = d->sections[sc].next) {
+				for(s32 m = d->sections[sc].first_member; m >= 0; m = d->members[m].next) {
+					NodeMember *mem = &d->members[m];
+					char type[80], name[64];
+					snprintf(type, sizeof(type), "%s", mem->type[0] ? mem->type : "string");
+					snprintf(name, sizeof(name), "%s", mem->name);
+					for(char *c = type; *c; ++c) if(*c == ' ') *c = '_';
+					for(char *c = name; *c; ++c) if(*c == ' ') *c = '_';
+					strbuf_fmt(&b, "        %s %s", type, name);
+					if(!strncmp(mem->badge, "PK", 2) || !strncmp(mem->badge, "FK", 2) || !strncmp(mem->badge, "UK", 2)) strbuf_fmt(&b, " %.2s", mem->badge);
+					strbuf_fmt(&b, "\n");
+				}
+			}
+			strbuf_fmt(&b, "    }\n");
+		}
+		for(u32 i = 0; i < d->edge_count; ++i) {
+			DiagramEdge *e = &d->edges[i];
+			if(!e->alive) continue;
+			DiagramNode *na = &d->nodes[e->src], *nb = &d->nodes[e->dst];
+			if(node_kind_is_drawing(na->kind) || node_kind_is_drawing(nb->kind)) continue;
+			const char *l = dsl_er_side(e->src_head, true), *r = dsl_er_side(e->dst_head, false);
+			if(!l) l = "||";
+			if(!r) r = "||";
+			strbuf_fmt(&b, "    ");
+			ix_emit_id(&b, na->key);
+			strbuf_fmt(&b, " %s%s%s ", l, edge_style(e).line == LINE_DASHED ? ".." : "--", r);
+			ix_emit_id(&b, nb->key);
+			strbuf_fmt(&b, " : \"");
+			ix_emit_text(&b, e->label[0] ? e->label : "relates", true);
+			strbuf_fmt(&b, "\"\n");
 		}
 		return ToString8Size((u8 *)b.data, b.size);
 	}
@@ -1873,6 +1938,7 @@ internal b32 diagram_export_by_extension(Diagram *d, const char *path, const cha
 		if(style && !strncasecmp(style, "class", 5)) ms = MERMAID_CLASS;
 		else if(style && (!strncasecmp(style, "flow", 4) || !strcasecmp(style, "graph"))) ms = MERMAID_FLOWCHART;
 		else if(style && !strncasecmp(style, "seq", 3)) ms = MERMAID_SEQUENCE;
+		else if(style && (!strcasecmp(style, "er") || !strncasecmp(style, "entity", 6))) ms = MERMAID_ER;
 		String8 text = diagram_export_mermaid(scratch.arena, d, ms);
 		if(path_has_extension(path, ".md")) {
 			// markdown: a fenced block github / gitlab render

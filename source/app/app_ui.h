@@ -131,6 +131,7 @@ struct Layout {
 
 #define UI_LAYOUT_VERSION 2
 #define UI_MESSAGE_LOG    64
+#define UI_CMD_HISTORY    16
 
 //- overlays & canvas interactions
 
@@ -162,6 +163,12 @@ typedef enum EditTargetKind {
 	EDIT_DIAGRAM_REPO,  // repo url (or a template with {path} {line} {ref})
 	EDIT_DIAGRAM_REF,   // branch / tag / commit
 	EDIT_DIAGRAM_ROOT,  // local checkout links resolve against
+	EDIT_NODE_FILL,
+	EDIT_NODE_TEXT_COLOR,
+	EDIT_NODE_FONT,
+	EDIT_NODE_STROKE,
+	EDIT_NODE_RADIUS,
+	EDIT_EDGE_WIDTH,
 } EditTargetKind;
 
 typedef enum CanvasDragMode {
@@ -175,7 +182,18 @@ typedef enum CanvasDragMode {
 	CANVAS_DRAG_BEND,     // moving one bend (waypoint) of the selected edge
 	CANVAS_DRAG_MESSAGE,  // moving a sequence message up / down
 	CANVAS_DRAG_ENDPOINT, // dragging the selected edge's src (canvas_drag_bend 1) or dst (2) end to another node
+	CANVAS_DRAG_PEN,      // pen tool: a freehand stroke
+	CANVAS_DRAG_LINE,     // line tool: a line from the press to the release, loose ends become points
 } CanvasDragMode;
+
+// NOTE: what a left drag on the canvas does. select is the normal mode, the others stay on until esc
+typedef enum CanvasTool {
+	TOOL_SELECT,
+	TOOL_LINE,
+	TOOL_PEN,
+} CanvasTool;
+
+#define PEN_MAX_POINTS 4096
 
 typedef enum DocTargetKind {
 	DOC_TARGET_DIAGRAM,
@@ -223,6 +241,23 @@ struct PngExport {
 	char result[256];
 };
 
+// NOTE: what the mouse is over in any view (a canvas node, an outline row, a source line), so every
+// other view can light up the same thing. written during a frame into hover_next, read from hover
+typedef enum HoverKind {
+	HOVER_NONE,
+	HOVER_NODE,
+	HOVER_SECTION,
+	HOVER_MEMBER,
+	HOVER_EDGE,
+} HoverKind;
+
+typedef struct HoverRef HoverRef;
+struct HoverRef {
+	u32 kind;  // HoverKind
+	s32 index; // node / section / member / edge
+	s32 node;  // owning node (section, member), the node itself for HOVER_NODE, -1 for edges
+};
+
 typedef struct SearchResult SearchResult;
 struct SearchResult {
 	u32 kind; // 0 = node, 1 = edge, 2 = member
@@ -260,6 +295,8 @@ struct App {
 	s32 active_node; // -1 none
 	s32 active_edge; // -1 none
 	b32 pan_to_active;
+	HoverRef hover;      // last frame's, what views highlight
+	HoverRef hover_next; // filled while this frame draws
 
 	//- canvas interaction state
 	CanvasDragMode canvas_drag;
@@ -267,6 +304,8 @@ struct App {
 	s32            canvas_drag_node;
 	s32            canvas_hover_node;
 	s32            canvas_hover_edge;
+	s32            canvas_hover_view; // the canvas the mouse is over (-1), where canvas_mouse_x / y are
+	f32            canvas_mouse_x, canvas_mouse_y;
 	s32            canvas_near_node;  // mouse just outside this node's border: its port dots show
 	u32            canvas_connect_kind; // EdgeKind for newly dragged edges
 	f32            canvas_drag_start_x, canvas_drag_start_y;
@@ -290,6 +329,13 @@ struct App {
 	f32            canvas_drag_applied_x, canvas_drag_applied_y;
 	f32            canvas_drag_grab_x, canvas_drag_grab_y; // resize: handle offset from the mouse
 	u8             canvas_marquee_base[DIAGRAM_MAX_NODES]; // shift+marquee adds to this selection
+	u32            canvas_tool;       // CanvasTool
+	u32            shape_tool;        // NodeShape that s adds (the last one used)
+	b32            canvas_connect_right; // the connect drag started with the right button (a click opens the link)
+	s32            line_start_node;   // line tool: the node under the press, -1 = a loose end
+	f32            line_start_x, line_start_y;
+	Vec2f          pen_points[PEN_MAX_POINTS];
+	u32            pen_count;
 
 	//- file watch (auto revert): the open file's stamp as last loaded / saved / seen
 	char           watch_path[512];
@@ -315,6 +361,15 @@ struct App {
 	char           input[512];
 	u32            input_size;
 	u32            input_cursor; // byte offset, kept <= input_size (input_clamp)
+	// NOTE: the command bar's completion menu. tab cycles: the text before the first tab is kept in
+	// complete_base (esc goes back to it) and the list keeps showing its matches
+	char           complete_base[512];
+	u32            complete_base_size;
+	b32            complete_cycling;
+	b32            complete_picked; // the highlight was moved on purpose: enter takes it
+	s32            complete_first;  // first row shown (the list scrolls)
+	char           cmd_history[UI_CMD_HISTORY][128]; // newest first
+	u32            cmd_history_count;
 	b32            search_backward;
 	char           last_search[64];
 	u32            last_search_size;

@@ -23,6 +23,9 @@ layout(location = 0) out vec4 out_color;
 #define KIND_LINE     4.0
 #define KIND_DIAMOND  5.0
 #define KIND_ARROW    6.0
+#define KIND_ELLIPSE  7.0
+#define KIND_HEXAGON  8.0  // points left and right, params.x = how far the points stick out
+#define KIND_PARALLEL 9.0  // parallelogram leaning right, params.x = the skew
 
 float ndot(vec2 a, vec2 b) { return a.x * b.x - a.y * b.y; }
 
@@ -66,6 +69,34 @@ float sd_triangle(vec2 p, vec2 h)
 	vec2 c = vec2( h.x, 0.0);
 	vec2 m = (a + b + c) / 3.0;
 	return max(max(sd_edge(p, a, b, m), sd_edge(p, b, c, m)), sd_edge(p, c, a, m));
+}
+
+// NOTE: close to the distance near the outline (what aa and borders need), from iq
+float sd_ellipse_approx(vec2 p, vec2 h)
+{
+	h = max(abs(h), vec2(1e-3));
+	float k0 = length(p / h);
+	float k1 = length(p / (h * h));
+	return k0 * (k0 - 1.0) / max(k1, 1e-6);
+}
+
+// convex polygons as the max of their edge half planes: exact inside, slightly off outside corners
+float sd_hexagon(vec2 p, vec2 h, float inset)
+{
+	inset = clamp(inset, 0.0, h.x);
+	vec2 a = vec2(-h.x, 0.0), b = vec2(-h.x + inset, -h.y), c = vec2(h.x - inset, -h.y);
+	vec2 d = vec2(h.x, 0.0),  e = vec2(h.x - inset, h.y),   f = vec2(-h.x + inset, h.y);
+	vec2 m = vec2(0.0);
+	float r = max(max(sd_edge(p, a, b, m), sd_edge(p, b, c, m)), max(sd_edge(p, c, d, m), sd_edge(p, d, e, m)));
+	return max(r, max(sd_edge(p, e, f, m), sd_edge(p, f, a, m)));
+}
+
+float sd_parallelogram(vec2 p, vec2 h, float skew)
+{
+	skew = clamp(skew, 0.0, h.x * 1.8);
+	vec2 a = vec2(-h.x + skew, -h.y), b = vec2(h.x, -h.y), c = vec2(h.x - skew, h.y), d = vec2(-h.x, h.y);
+	vec2 m = vec2(0.0);
+	return max(max(sd_edge(p, a, b, m), sd_edge(p, b, c, m)), max(sd_edge(p, c, d, m), sd_edge(p, d, a, m)));
 }
 
 void main()
@@ -128,6 +159,9 @@ void main()
 	if(kind == KIND_TRIANGLE)     d = sd_triangle(v_local, v_half);
 	else if(kind == KIND_CIRCLE)  d = length(v_local) - min(abs(v_half.x), abs(v_half.y));
 	else if(kind == KIND_DIAMOND) d = sd_diamond(v_local, v_half);
+	else if(kind == KIND_ELLIPSE) d = sd_ellipse_approx(v_local, abs(v_half));
+	else if(kind == KIND_HEXAGON) d = sd_hexagon(v_local, abs(v_half), v_params.x);
+	else if(kind == KIND_PARALLEL) d = sd_parallelogram(v_local, abs(v_half), v_params.x);
 	else                          d = sd_round_box(v_local, abs(v_half), radius);
 
 	float alpha = 1.0 - smoothstep(-softness, softness, d);

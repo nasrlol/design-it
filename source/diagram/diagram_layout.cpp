@@ -32,11 +32,38 @@ internal Vec2f port_normal(u32 side)
 	return Vec2f{1.0f, 0.0f};
 }
 
+// NOTE: how far from the centre a shape's outline is, along a side's axis, at an offset across it
+// (1 = the box edge). ellipses and diamonds curve in, the rest are flat where the ports are
+internal f32 shape_edge_scale(DiagramNode *n, b32 vertical_side, f32 offset)
+{
+	if(n->kind != NODE_SHAPE) return 1.0f;
+	f32 half = vertical_side ? n->w * 0.5f : n->h * 0.5f; // the extent across the side
+	f32 t    = (half > 1e-3f) ? Clamp(fabsf(offset) / half, 0.0f, 1.0f) : 0.0f;
+	switch(n->shape) {
+		case SHAPE_ELLIPSE: case SHAPE_CIRCLE: return sqrtf(Max(1.0f - t * t, 0.0f));
+		case SHAPE_DIAMOND: return 1.0f - t;
+	}
+	return 1.0f;
+}
+
 internal Vec2f node_port_point(Diagram *d, s32 node_index, u32 side, s32 member_index, f32 slot_offset)
 {
 	DiagramNode *n = &d->nodes[node_index];
 	f32 cx = n->x + n->w * 0.5f;
 	f32 cy = n->y + n->h * 0.5f;
+	if(n->kind == NODE_POINT) return Vec2f{cx, cy};
+	if(n->kind == NODE_SHAPE) {
+		f32 ox = Clamp(slot_offset, -n->w * 0.35f, n->w * 0.35f);
+		f32 oy = Clamp(slot_offset, -n->h * 0.35f, n->h * 0.35f);
+		f32 sv = shape_edge_scale(n, true, ox), sh = shape_edge_scale(n, false, oy);
+		f32 skew = (n->shape == SHAPE_PARALLELOGRAM) ? n->w * 0.1f : 0.0f; // the slanted sides' middles
+		switch(side) {
+			case PORT_NORTH: return Vec2f{cx + ox, cy - n->h * 0.5f * sv};
+			case PORT_SOUTH: return Vec2f{cx + ox, cy + n->h * 0.5f * sv};
+			case PORT_EAST:  return Vec2f{cx + n->w * 0.5f * sh - skew, cy + oy};
+			case PORT_WEST:  return Vec2f{cx - n->w * 0.5f * sh + skew, cy + oy};
+		}
+	}
 	if(member_index >= 0 && (side == PORT_EAST || side == PORT_WEST)) {
 		f32 my = Clamp(diagram_member_world_y(d, node_index, member_index), n->y + 12.0f, n->y + n->h - 12.0f);
 		return Vec2f{(side == PORT_EAST) ? (n->x + n->w) : n->x, my};
@@ -61,6 +88,19 @@ internal Vec2f rect_clip_ray(DiagramNode *n, f32 tx, f32 ty)
 	if(fabsf(dx) < 1e-4f && fabsf(dy) < 1e-4f) return Vec2f{cx, cy};
 	f32 hw = n->w * 0.5f;
 	f32 hh = n->h * 0.5f;
+	if(n->kind == NODE_POINT) return Vec2f{cx, cy};
+	if(n->kind == NODE_SHAPE && hw > 1e-3f && hh > 1e-3f) {
+		// NOTE: the ray from the centre meets the outline at s * (dx, dy)
+		f32 ux = dx / hw, uy = dy / hh;
+		if(n->shape == SHAPE_ELLIPSE || n->shape == SHAPE_CIRCLE) {
+			f32 s = 1.0f / Max(sqrtf(ux * ux + uy * uy), 1e-6f);
+			return Vec2f{cx + dx * s, cy + dy * s};
+		}
+		if(n->shape == SHAPE_DIAMOND) {
+			f32 s = 1.0f / Max(fabsf(ux) + fabsf(uy), 1e-6f);
+			return Vec2f{cx + dx * s, cy + dy * s};
+		}
+	}
 	f32 sx = (fabsf(dx) > 1e-4f) ? (hw / fabsf(dx)) : 1e9f;
 	f32 sy = (fabsf(dy) > 1e-4f) ? (hh / fabsf(dy)) : 1e9f;
 	f32 s  = Min(sx, sy);
@@ -82,6 +122,145 @@ internal void edge_parallel_slot(Diagram *d, s32 edge_index, s32 *out_rank, s32 
 	}
 	*out_rank  = rank;
 	*out_total = total;
+}
+
+// NOTE: which side of each node an edge leaves / arrives at: the chosen port, else facing the other
+// node (or the nearest bend), horizontal when an end is pinned to a member row
+internal void edge_resolve_sides(Diagram *d, DiagramEdge *e, u32 *out_src, u32 *out_dst)
+{
+	DiagramNode *a = &d->nodes[e->src];
+	DiagramNode *b = &d->nodes[e->dst];
+	f32 acx = a->x + a->w * 0.5f, acy = a->y + a->h * 0.5f;
+	f32 bcx = b->x + b->w * 0.5f, bcy = b->y + b->h * 0.5f;
+	f32 dx  = bcx - acx;
+	f32 dy  = bcy - acy;
+	u32 src_side = e->src_port;
+	u32 dst_side = e->dst_port;
+	b32 prefer_h = (e->src_member >= 0 || e->dst_member >= 0) || (fabsf(dx) * 0.85f >= fabsf(dy));
+	if(e->waypoint_count > 0) {
+		// NOTE: with bends the ends face their nearest bend, not the other node
+		Vec2f first = e->waypoints[0];
+		Vec2f last  = e->waypoints[e->waypoint_count - 1];
+		if(src_side == PORT_AUTO) {
+			f32 sx = first.x - acx, sy = first.y - acy;
+			b32 h  = (e->src_member >= 0) || fabsf(sx) * a->h >= fabsf(sy) * a->w;
+			src_side = h ? ((sx >= 0.0f) ? PORT_EAST : PORT_WEST) : ((sy >= 0.0f) ? PORT_SOUTH : PORT_NORTH);
+		}
+		if(dst_side == PORT_AUTO) {
+			f32 tx = last.x - bcx, ty = last.y - bcy;
+			b32 h  = (e->dst_member >= 0) || fabsf(tx) * b->h >= fabsf(ty) * b->w;
+			dst_side = h ? ((tx >= 0.0f) ? PORT_EAST : PORT_WEST) : ((ty >= 0.0f) ? PORT_SOUTH : PORT_NORTH);
+		}
+	}
+	if(src_side == PORT_AUTO) {
+		if(prefer_h) src_side = (dx >= 0.0f) ? PORT_EAST : PORT_WEST;
+		else         src_side = (dy >= 0.0f) ? PORT_SOUTH : PORT_NORTH;
+	}
+	if(dst_side == PORT_AUTO) {
+		if(prefer_h) dst_side = (dx >= 0.0f) ? PORT_WEST : PORT_EAST;
+		else         dst_side = (dy >= 0.0f) ? PORT_NORTH : PORT_SOUTH;
+	}
+	*out_src = src_side;
+	*out_dst = dst_side;
+}
+
+// NOTE: an edge end that takes a slot on its node's side. not: sequence messages and self loops (their
+// own geometry), clean straight rays (they leave from the centre line), points (one spot), and ends
+// pinned to a member row on the left / right (their height is the row's)
+internal b32 edge_end_slotted(Diagram *d, s32 edge_index, u32 end, u32 side)
+{
+	DiagramEdge *e = &d->edges[edge_index];
+	if(e->src == e->dst || diagram_edge_is_message(d, edge_index)) return false;
+	u32 routing = (e->routing == ROUTE_AUTO) ? d->default_routing : e->routing;
+	if(routing == ROUTE_STRAIGHT && e->src_port == PORT_AUTO && e->dst_port == PORT_AUTO && e->src_member < 0 && e->dst_member < 0 && e->waypoint_count == 0) return false;
+	s32 node   = end ? e->dst : e->src;
+	s32 member = end ? e->dst_member : e->src_member;
+	if(d->nodes[node].kind == NODE_POINT) return false;
+	if(member >= 0 && (side == PORT_EAST || side == PORT_WEST)) return false;
+	return true;
+}
+
+typedef struct SlotEnd SlotEnd;
+struct SlotEnd {
+	s32 node;
+	u32 side;
+	f32 key;   // where the line goes, along the side: lines that go further left / up sit further left / up
+	s32 edge;
+	u32 end;   // 0 src, 1 dst
+};
+
+internal int slot_end_compare(const void *pa, const void *pb)
+{
+	const SlotEnd *a = (const SlotEnd *)pa, *b = (const SlotEnd *)pb;
+	if(a->node != b->node) return a->node < b->node ? -1 : 1;
+	if(a->side != b->side) return a->side < b->side ? -1 : 1;
+	if(a->key != b->key)   return a->key < b->key ? -1 : 1;
+	if(a->edge != b->edge) return a->edge < b->edge ? -1 : 1;
+	return (int)a->end - (int)b->end;
+}
+
+// NOTE: spreads the ends that share a node side along it. cached: recomputed only when something
+// that moves an end changed (a cheap hash of the geometry and the edges says so), checked at most
+// once per route_epoch (the app bumps it every frame)
+internal void diagram_update_slots(Diagram *d)
+{
+	if(!d->end_slot || d->slot_epoch == d->route_epoch) return;
+	d->slot_epoch = d->route_epoch;
+
+	u64 h = 1469598103934665603ull;
+	#define SLOT_HASH(v) do { u32 bits_; f32 f_ = (f32)(v); MemCpy(&bits_, &f_, 4); h = (h ^ bits_) * 1099511628211ull; } while(0)
+	SLOT_HASH(d->node_count); SLOT_HASH(d->edge_count); SLOT_HASH(d->default_routing);
+	for(u32 i = 0; i < d->node_count; ++i) {
+		DiagramNode *n = &d->nodes[i];
+		SLOT_HASH(n->alive);
+		if(!n->alive) continue;
+		SLOT_HASH(n->x); SLOT_HASH(n->y); SLOT_HASH(n->w); SLOT_HASH(n->h); SLOT_HASH(n->kind);
+	}
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		DiagramEdge *e = &d->edges[i];
+		SLOT_HASH(e->alive);
+		if(!e->alive) continue;
+		SLOT_HASH(e->src); SLOT_HASH(e->dst); SLOT_HASH(e->src_port); SLOT_HASH(e->dst_port); SLOT_HASH(e->routing);
+		SLOT_HASH(e->src_member); SLOT_HASH(e->dst_member); SLOT_HASH(e->kind); SLOT_HASH(e->waypoint_count);
+		if(e->waypoint_count) { SLOT_HASH(e->waypoints[0].x); SLOT_HASH(e->waypoints[0].y); SLOT_HASH(e->waypoints[e->waypoint_count - 1].x); SLOT_HASH(e->waypoints[e->waypoint_count - 1].y); }
+	}
+	#undef SLOT_HASH
+	if(h == d->slot_sig) return;
+	d->slot_sig = h;
+
+	ScratchArena sc = ScratchGet();
+	SlotEnd *ends  = PushArray(sc.arena, SlotEnd, d->edge_count * 2 + 1);
+	u32      count = 0;
+	MemSetZero(d->end_slot, sizeof(f32) * d->edge_count * 2);
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		DiagramEdge *e = &d->edges[i];
+		if(!e->alive || e->src < 0 || e->dst < 0 || !d->nodes[e->src].alive || !d->nodes[e->dst].alive) continue;
+		if(e->src == e->dst || diagram_edge_is_message(d, (s32)i)) continue;
+		u32 sides[2];
+		edge_resolve_sides(d, e, &sides[0], &sides[1]);
+		for(u32 end = 0; end < 2; ++end) {
+			if(!edge_end_slotted(d, (s32)i, end, sides[end])) continue;
+			s32 node = end ? e->dst : e->src, other = end ? e->src : e->dst;
+			Vec2f to = {d->nodes[other].x + d->nodes[other].w * 0.5f, d->nodes[other].y + d->nodes[other].h * 0.5f};
+			if(e->waypoint_count) to = end ? e->waypoints[e->waypoint_count - 1] : e->waypoints[0];
+			b32 along_x = (sides[end] == PORT_NORTH || sides[end] == PORT_SOUTH);
+			ends[count++] = SlotEnd{node, sides[end], along_x ? to.x : to.y, (s32)i, end};
+		}
+	}
+	qsort(ends, count, sizeof(SlotEnd), slot_end_compare);
+	for(u32 g = 0; g < count;) {
+		u32 n = 1;
+		while(g + n < count && ends[g + n].node == ends[g].node && ends[g + n].side == ends[g].side) ++n;
+		if(n > 1) {
+			DiagramNode *node = &d->nodes[ends[g].node];
+			b32 along_x = (ends[g].side == PORT_NORTH || ends[g].side == PORT_SOUTH);
+			f32 room    = (along_x ? node->w : node->h) * 0.7f;
+			f32 step    = Min(22.0f, room / (f32)(n - 1));
+			for(u32 k = 0; k < n; ++k) d->end_slot[ends[g + k].edge * 2 + ends[g + k].end] = ((f32)k - (f32)(n - 1) * 0.5f) * step;
+		}
+		g += n;
+	}
+	scratch_end(&sc);
 }
 
 internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
@@ -169,33 +348,14 @@ internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 	f32 dx  = bcx - acx;
 	f32 dy  = bcy - acy;
 
-	// pick auto port sides based on relative placement & member pinning
-	u32 src_side = e->src_port;
-	u32 dst_side = e->dst_port;
-	b32 prefer_h = (e->src_member >= 0 || e->dst_member >= 0) || (fabsf(dx) * 0.85f >= fabsf(dy));
-	if(e->waypoint_count > 0) {
-		// NOTE: with bends the ends face their nearest bend, not the other node
-		Vec2f first = e->waypoints[0];
-		Vec2f last  = e->waypoints[e->waypoint_count - 1];
-		if(src_side == PORT_AUTO) {
-			f32 sx = first.x - acx, sy = first.y - acy;
-			b32 h  = (e->src_member >= 0) || fabsf(sx) * a->h >= fabsf(sy) * a->w;
-			src_side = h ? ((sx >= 0.0f) ? PORT_EAST : PORT_WEST) : ((sy >= 0.0f) ? PORT_SOUTH : PORT_NORTH);
-		}
-		if(dst_side == PORT_AUTO) {
-			f32 tx = last.x - bcx, ty = last.y - bcy;
-			b32 h  = (e->dst_member >= 0) || fabsf(tx) * b->h >= fabsf(ty) * b->w;
-			dst_side = h ? ((tx >= 0.0f) ? PORT_EAST : PORT_WEST) : ((ty >= 0.0f) ? PORT_SOUTH : PORT_NORTH);
-		}
-	}
-	if(src_side == PORT_AUTO) {
-		if(prefer_h) src_side = (dx >= 0.0f) ? PORT_EAST : PORT_WEST;
-		else         src_side = (dy >= 0.0f) ? PORT_SOUTH : PORT_NORTH;
-	}
-	if(dst_side == PORT_AUTO) {
-		if(prefer_h) dst_side = (dx >= 0.0f) ? PORT_WEST : PORT_EAST;
-		else         dst_side = (dy >= 0.0f) ? PORT_NORTH : PORT_SOUTH;
-	}
+	u32 src_side = PORT_AUTO, dst_side = PORT_AUTO;
+	edge_resolve_sides(d, e, &src_side, &dst_side);
+
+	// NOTE: each end takes its slot along its side (shared with every other line on that side, see
+	// diagram_update_slots), so crow's feet and arrowheads never sit on top of each other
+	diagram_update_slots(d);
+	f32 src_off = d->end_slot ? d->end_slot[edge_index * 2 + 0] : slot_offset;
+	f32 dst_off = d->end_slot ? d->end_slot[edge_index * 2 + 1] : slot_offset;
 
 	Vec2f p0, p1;
 	if(routing == ROUTE_STRAIGHT && e->src_port == PORT_AUTO && e->dst_port == PORT_AUTO && e->src_member < 0 && e->dst_member < 0 && e->waypoint_count == 0) {
@@ -215,8 +375,8 @@ internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 		out->src_mult_pos = Vec2f{p0.x + out->src_dir.x * 18.0f + ny * 10.0f, p0.y + out->src_dir.y * 18.0f - nx * 10.0f};
 		out->dst_mult_pos = Vec2f{p1.x - out->dst_dir.x * 22.0f + ny * 10.0f, p1.y - out->dst_dir.y * 22.0f - nx * 10.0f};
 	} else if(e->waypoint_count > 0) {
-		p0 = node_port_point(d, e->src, src_side, e->src_member, slot_offset);
-		p1 = node_port_point(d, e->dst, dst_side, e->dst_member, slot_offset);
+		p0 = node_port_point(d, e->src, src_side, e->src_member, src_off);
+		p1 = node_port_point(d, e->dst, dst_side, e->dst_member, dst_off);
 		Vec2f via[DIAGRAM_MAX_WAYPOINTS + 2];
 		u32   via_count = 0;
 		via[via_count++] = p0;
@@ -281,8 +441,8 @@ internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 		out->src_mult_pos = Vec2f{p0.x + out->src_dir.x * 18.0f, p0.y + out->src_dir.y * 18.0f - 10.0f};
 		out->dst_mult_pos = Vec2f{p1.x - out->dst_dir.x * 22.0f, p1.y - out->dst_dir.y * 22.0f - 10.0f};
 	} else if(routing == ROUTE_BEZIER) {
-		p0 = node_port_point(d, e->src, src_side, e->src_member, slot_offset);
-		p1 = node_port_point(d, e->dst, dst_side, e->dst_member, slot_offset);
+		p0 = node_port_point(d, e->src, src_side, e->src_member, src_off);
+		p1 = node_port_point(d, e->dst, dst_side, e->dst_member, dst_off);
 		Vec2f sn = port_normal(src_side);
 		Vec2f dn = port_normal(dst_side);
 		f32   dist = sqrtf((p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y));
@@ -301,8 +461,8 @@ internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 		out->dst_mult_pos = Vec2f{p1.x + dn.x * 24.0f, p1.y + dn.y * 24.0f - 10.0f};
 	} else {
 		// ORTHOGONAL (Manhattan) routing with clean port stubs
-		p0 = node_port_point(d, e->src, src_side, e->src_member, slot_offset);
-		p1 = node_port_point(d, e->dst, dst_side, e->dst_member, slot_offset);
+		p0 = node_port_point(d, e->src, src_side, e->src_member, src_off);
+		p1 = node_port_point(d, e->dst, dst_side, e->dst_member, dst_off);
 		Vec2f sn   = port_normal(src_side);
 		Vec2f dn   = port_normal(dst_side);
 		f32   stub = 22.0f;

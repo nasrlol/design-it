@@ -32,6 +32,7 @@ typedef enum AlignMode {
 
 internal f32  diagram_member_world_y(Diagram *d, s32 node_index, s32 member_index);
 internal b32  diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out);
+internal void diagram_update_slots(Diagram *d);
 internal s32  diagram_hit_test_node(Diagram *d, f32 wx, f32 wy);
 internal s32  diagram_hit_test_edge(Diagram *d, f32 wx, f32 wy, f32 tolerance);
 internal Rect diagram_bounds(Diagram *d);

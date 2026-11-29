@@ -602,9 +602,14 @@ internal int app_run(App *app)
 	app->canvas_drag_node   = -1;
 	app->canvas_hover_node  = -1;
 	app->canvas_hover_edge  = -1;
+	app->canvas_hover_view  = -1;
+	app->shape_tool         = SHAPE_ROUNDED;
+	app->line_start_node    = -1;
 	app->canvas_near_node   = -1;
 	app->canvas_hover_marker = -1;
 	app->canvas_drag_edge   = -1;
+	app->hover      = HoverRef{HOVER_NONE, -1, -1};
+	app->hover_next = HoverRef{HOVER_NONE, -1, -1};
 
 	settings_default(&app->settings);
 	ui_layout_default(&app->layout);

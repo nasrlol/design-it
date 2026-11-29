@@ -186,6 +186,21 @@ internal void draw_diamond(DrawList *list, Rect rect, u32 color, f32 border)
 	draw_shape(list, rect, color, color, 0.0f, border, 0.5f / list->scale, DRAW_KIND_DIAMOND);
 }
 
+internal void draw_ellipse(DrawList *list, Rect rect, u32 color, f32 border)
+{
+	draw_shape(list, rect, color, color, 0.0f, border, 0.5f / list->scale, DRAW_KIND_ELLIPSE);
+}
+
+internal void draw_hexagon(DrawList *list, Rect rect, f32 inset, u32 color, f32 border)
+{
+	draw_shape(list, rect, color, color, inset, border, 0.5f / list->scale, DRAW_KIND_HEXAGON);
+}
+
+internal void draw_parallelogram(DrawList *list, Rect rect, f32 skew, u32 color, f32 border)
+{
+	draw_shape(list, rect, color, color, skew, border, 0.5f / list->scale, DRAW_KIND_PARALLEL);
+}
+
 internal void draw_line_dashed(DrawList *list, f32 x0, f32 y0, f32 x1, f32 y1, f32 thickness, f32 dash_period, f32 dash_phase, u32 color)
 {
 	f32  half_w   = Max(thickness * 0.5f, 0.35f / list->scale);

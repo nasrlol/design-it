@@ -14,6 +14,9 @@ typedef enum DrawKind {
 	DRAW_KIND_LINE     = 4,
 	DRAW_KIND_DIAMOND  = 5,
 	DRAW_KIND_ARROW    = 6,
+	DRAW_KIND_ELLIPSE  = 7,
+	DRAW_KIND_HEXAGON  = 8, // radius = how far the left / right points stick out
+	DRAW_KIND_PARALLEL = 9, // radius = the skew
 } DrawKind;
 
 typedef enum DrawArrowStyle {
@@ -102,6 +105,9 @@ internal void draw_circle(DrawList *list, f32 cx, f32 cy, f32 r, u32 color);
 internal void draw_square(DrawList *list, f32 cx, f32 cy, f32 half, u32 color);
 internal void draw_ring(DrawList *list, f32 cx, f32 cy, f32 r, f32 thickness, u32 color);
 internal void draw_diamond(DrawList *list, Rect rect, u32 color, f32 border);
+internal void draw_ellipse(DrawList *list, Rect rect, u32 color, f32 border);              // border 0 = filled
+internal void draw_hexagon(DrawList *list, Rect rect, f32 inset, u32 color, f32 border);
+internal void draw_parallelogram(DrawList *list, Rect rect, f32 skew, u32 color, f32 border);
 internal void draw_line(DrawList *list, f32 x0, f32 y0, f32 x1, f32 y1, f32 thickness, u32 color);
 internal void draw_line_dashed(DrawList *list, f32 x0, f32 y0, f32 x1, f32 y1, f32 thickness, f32 dash_period, f32 dash_phase, u32 color);
 internal void draw_arrow(DrawList *list, f32 tail_x, f32 tail_y, f32 tip_x, f32 tip_y, f32 half_width, f32 border, DrawArrowStyle style, u32 color);

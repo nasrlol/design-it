@@ -77,7 +77,7 @@ void main()
 		v_half          = vec2(len * 0.5, hw_border.x);
 		v_uv            = vec2(style, 0.0);
 	} else {
-		// RECT (0), TRIANGLE (2), CIRCLE (3), DIAMOND (5)
+		// RECT (0), TRIANGLE (2), CIRCLE (3), DIAMOND (5), ELLIPSE (7), HEXAGON (8), PARALLELOGRAM (9)
 		vec2  radius_border = unpackHalf2x16(in_data.x);
 		float softness      = unpackHalf2x16(in_data.y & 0xFFFFu).x;
 		params              = vec4(radius_border, softness, kind);

@@ -58,11 +58,143 @@ internal void app_shell_open(const char *target)
 }
 #endif
 
+#if !PLATFORM_WINDOWS && !PLATFORM_APPLE
+internal b32 app_on_path(const char *program)
+{
+	const char *path = getenv("PATH");
+	if(!path) return false;
+	char dir[1024];
+	while(*path) {
+		u32 n = 0;
+		while(path[n] && path[n] != ':') ++n;
+		snprintf(dir, sizeof(dir), "%.*s/%s", (int)n, path, program);
+		if(n && access(dir, X_OK) == 0) return true;
+		path += n + (path[n] == ':');
+	}
+	return false;
+}
+
+internal void app_read_command(const char *command, char *out, u32 cap)
+{
+	out[0] = 0;
+	FILE *f = popen(command, "r");
+	if(!f) return;
+	if(!fgets(out, (int)cap, f)) out[0] = 0;
+	pclose(f);
+	u32 n = (u32)strlen(out);
+	while(n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) out[--n] = 0;
+}
+
+// NOTE: the desktop's default app for this kind of file (xdg-mime), as a command that opens it at a
+// line when it is an editor we know how to ask. "" = let xdg-open show the file
+internal void app_default_editor(const char *path, char *out, u32 cap)
+{
+	out[0] = 0;
+	if(!app_on_path("xdg-mime")) return;
+	local_persist char cached_mime[128], cached_app[256];
+	char quoted[1100], cmd[1300], mime[128], desktop[256];
+	snprintf(quoted, sizeof(quoted), "'%s'", path);
+	for(char *c = quoted + 1; c[1]; ++c) if(*c == '\'') *c = '?'; // no quotes inside quotes, good enough for a query
+	snprintf(cmd, sizeof(cmd), "xdg-mime query filetype %s 2>/dev/null", quoted);
+	app_read_command(cmd, mime, sizeof(mime));
+	if(!mime[0]) snprintf(mime, sizeof(mime), "text/plain");
+	if(!strcmp(mime, cached_mime)) {
+		snprintf(desktop, sizeof(desktop), "%s", cached_app);
+	} else {
+		snprintf(cmd, sizeof(cmd), "xdg-mime query default '%s' 2>/dev/null", mime);
+		app_read_command(cmd, desktop, sizeof(desktop));
+		if(!desktop[0] && strncmp(mime, "text/", 5) != 0) app_read_command("xdg-mime query default text/plain 2>/dev/null", desktop, sizeof(desktop));
+		snprintf(cached_mime, sizeof(cached_mime), "%s", mime);
+		snprintf(cached_app, sizeof(cached_app), "%s", desktop);
+	}
+	struct { const char *id, *program, *command; } known[] = {
+		{"codium",        "codium",            "codium -g {file}:{line}"},
+		{"cursor",        "cursor",            "cursor -g {file}:{line}"},
+		{"code",          "code",              "code -g {file}:{line}"},
+		{"zed",           "zed",               "zed {file}:{line}"},
+		{"zed",           "zeditor",           "zeditor {file}:{line}"},
+		{"sublime",       "subl",              "subl {file}:{line}"},
+		{"kate",          "kate",              "kate -l {line} {file}"},
+		{"kwrite",        "kwrite",            "kwrite -l {line} {file}"},
+		{"gedit",         "gedit",             "gedit +{line} {file}"},
+		{"TextEditor",    "gnome-text-editor", "gnome-text-editor +{line} {file}"},
+		{"mousepad",      "mousepad",          "mousepad --line {line} {file}"},
+		{"geany",         "geany",             "geany +{line} {file}"},
+		{"clion",         "clion",             "clion --line {line} {file}"},
+		{"idea",          "idea",              "idea --line {line} {file}"},
+		{"pycharm",       "pycharm",           "pycharm --line {line} {file}"},
+		{"emacs",         "emacsclient",       "emacsclient -n -a emacs +{line} {file}"},
+		{"emacs",         "emacs",             "emacs +{line} {file}"},
+		{"helix",         "",                  ""},
+		{"nvim",          "",                  ""},
+	};
+	for(u32 i = 0; i < ArrayCount(known); ++i) {
+		if(!strcasestr(desktop, known[i].id)) continue;
+		if(known[i].program[0] && app_on_path(known[i].program)) snprintf(out, cap, "%s", known[i].command);
+		return;
+	}
+}
+#endif
+
+#if !PLATFORM_WINDOWS && !PLATFORM_APPLE
+// NOTE: $VISUAL / $EDITOR as a command that opens a file at a line. a terminal editor (nvim, vim,
+// helix, nano ...) gets a terminal window: $TERMINAL, else the first one found. "" = none usable
+internal void app_env_editor(char *out, u32 cap)
+{
+	out[0] = 0;
+	const char *env = getenv("VISUAL");
+	if(!env || !env[0]) env = getenv("EDITOR");
+	if(!env || !env[0]) return;
+	char program[128] = {};
+	u32  n = 0;
+	while(env[n] && env[n] != ' ' && n + 1 < sizeof(program)) { program[n] = env[n]; ++n; }
+	const char *base = strrchr(program, '/');
+	base = base ? base + 1 : program;
+	if(!app_on_path(program) && program[0] != '/') return;
+	struct { const char *name, *args; b32 terminal; } editors[] = {
+		{"nvim", "+{line} {file}", 1}, {"vim", "+{line} {file}", 1}, {"vi", "+{line} {file}", 1}, {"nano", "+{line} {file}", 1},
+		{"micro", "+{line} {file}", 1}, {"kak", "+{line} {file}", 1}, {"hx", "{file}:{line}", 1}, {"helix", "{file}:{line}", 1},
+		{"emacs", "+{line} {file}", 0}, {"code", "-g {file}:{line}", 0}, {"codium", "-g {file}:{line}", 0}, {"zed", "{file}:{line}", 0},
+		{"subl", "{file}:{line}", 0}, {"kate", "-l {line} {file}", 0}, {"gedit", "+{line} {file}", 0},
+	};
+	for(u32 i = 0; i < ArrayCount(editors); ++i) {
+		if(strcmp(base, editors[i].name)) continue;
+		b32 nw = strstr(env, "-nw") != NULL || strstr(env, "-t ") != NULL;
+		if(!editors[i].terminal && !nw) { snprintf(out, cap, "%s %s", env, editors[i].args); return; }
+		// a terminal editor: a terminal around it
+		const char *term = getenv("TERMINAL");
+		struct { const char *name, *exec; } terms[] = {
+			{"kitty", ""}, {"foot", ""}, {"alacritty", "-e"}, {"ghostty", "-e"}, {"wezterm", "start --"}, {"konsole", "-e"},
+			{"gnome-terminal", "--"}, {"xfce4-terminal", "-x"}, {"xterm", "-e"},
+		};
+		for(u32 t = 0; t < ArrayCount(terms); ++t) {
+			b32 wanted = term && term[0] ? strstr(term, terms[t].name) != NULL : app_on_path(terms[t].name);
+			if(!wanted || !app_on_path(terms[t].name)) continue;
+			snprintf(out, cap, "%s %s %s %s", terms[t].name, terms[t].exec, env, editors[i].args);
+			return;
+		}
+		if(term && term[0] && app_on_path(term)) { snprintf(out, cap, "%s -e %s %s", term, env, editors[i].args); return; }
+		return;
+	}
+	snprintf(out, cap, "%s {file}", env); // an editor we don't know: at least the file
+}
+#endif
+
 // NOTE: DESIGN_IT_EDITOR="code -g {file}:{line}" (or "zed {file}:{line}", "kitty nvim +{line} {file}")
-// opens files at the line, without it the system opener shows the file
+// opens files at the line. without it: $VISUAL / $EDITOR (a terminal editor in a terminal), then the
+// desktop's default app for the file, at the line when it is an editor we know how to ask (vs code,
+// zed, sublime, kate, gedit, jetbrains, emacs ...), else the system opener shows the file
 internal void app_open_file_at(App *app, const char *path, u32 line)
 {
 	const char *editor = getenv("DESIGN_IT_EDITOR");
+#if !PLATFORM_WINDOWS && !PLATFORM_APPLE
+	char detected[256] = {};
+	if(!editor || !editor[0]) {
+		app_env_editor(detected, sizeof(detected));
+		if(!detected[0]) app_default_editor(path, detected, sizeof(detected));
+		if(detected[0]) editor = detected;
+	}
+#endif
 	if(editor && editor[0]) {
 		char quoted[1200], line_s[16], a[2048], b[2048];
 #if PLATFORM_WINDOWS
@@ -83,7 +215,10 @@ internal void app_open_file_at(App *app, const char *path, u32 line)
 		str_replace_all(b, sizeof(b), a, "{line}", line_s);
 		if(!strstr(editor, "{file}")) snprintf(b, sizeof(b), "%s %s", editor, quoted);
 		app_spawn_command(b);
-		app_message(app, "opened %s:%u in $DESIGN_IT_EDITOR", path, line);
+		char program[64] = {};
+		u32  pn = 0;
+		while(editor[pn] && editor[pn] != ' ' && pn + 1 < sizeof(program)) { program[pn] = editor[pn]; ++pn; }
+		app_message(app, "opened %s:%u in %s", path, line ? line : 1, program);
 		return;
 	}
 	app_shell_open(path);

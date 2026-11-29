@@ -27,8 +27,62 @@ typedef enum NodeKind {
 	NODE_NOTE,      // architecture note / invariant / ADR
 	NODE_LIFELINE,  // sequence diagram participant: header box + dashed lifeline down
 	NODE_ACTOR,     // sequence diagram actor: stick figure + lifeline
+	NODE_SHAPE,     // free drawing: a plain shape (NodeShape) with centred text, no header
+	NODE_POINT,     // an invisible anchor: the loose end of a free line
+	NODE_SKETCH,    // a freehand stroke, its points scale with the node
+	NODE_ENTITY,    // er entity: header + attribute rows (PK / FK in the badge)
 	NODE_KIND_COUNT,
 } NodeKind;
+
+typedef enum NodeShape {
+	SHAPE_RECT,
+	SHAPE_ROUNDED,
+	SHAPE_ELLIPSE,
+	SHAPE_CIRCLE,
+	SHAPE_DIAMOND,
+	SHAPE_HEXAGON,
+	SHAPE_PARALLELOGRAM,
+	SHAPE_CYLINDER,
+	SHAPE_TEXT,         // just the text: no border, no fill
+	SHAPE_COUNT,
+} NodeShape;
+
+typedef enum TextAlign {
+	TEXT_ALIGN_AUTO,   // centred in shapes, left elsewhere
+	TEXT_ALIGN_LEFT,
+	TEXT_ALIGN_CENTER,
+	TEXT_ALIGN_RIGHT,
+	TEXT_ALIGN_COUNT,
+} TextAlign;
+
+// NOTE: what an edge end looks like. HEAD_DEFAULT takes it from the edge kind. the last six are
+// crow's foot (information engineering) cardinalities for er diagrams
+typedef enum EdgeHead {
+	HEAD_DEFAULT,
+	HEAD_NONE,
+	HEAD_ARROW,        // open chevron
+	HEAD_FILLED,       // filled triangle
+	HEAD_TRIANGLE,     // hollow triangle (inheritance)
+	HEAD_DIAMOND,      // filled diamond (composition)
+	HEAD_ODIAMOND,     // hollow diamond (aggregation)
+	HEAD_CIRCLE,       // hollow circle
+	HEAD_DOT,          // filled circle
+	HEAD_ONE,          // |   exactly one (single bar)
+	HEAD_ONLY_ONE,     // ||  one and only one
+	HEAD_ZERO_ONE,     // o|  zero or one
+	HEAD_MANY,         // <   many (crow's foot)
+	HEAD_ONE_MANY,     // |<  one or many
+	HEAD_ZERO_MANY,    // o<  zero or many
+	EDGE_HEAD_COUNT,
+} EdgeHead;
+
+typedef enum LineStyle {
+	LINE_DEFAULT,
+	LINE_SOLID,
+	LINE_DASHED,
+	LINE_DOTTED,
+	LINE_STYLE_COUNT,
+} LineStyle;
 
 typedef enum NodeBorderStyle {
 	BORDER_SOLID,
@@ -128,6 +182,17 @@ struct DiagramNode {
 
 	// transient per-frame metrics for member-level edge anchoring
 	f32  header_h;
+
+	// NOTE: drawing style, appended so .dit files from older builds still load (zero = default)
+	u32  shape;         // NodeShape (NODE_SHAPE)
+	u32  fill;          // 0 = theme, else 0xRRGGBBAA body fill
+	u32  text_color;    // 0 = theme
+	f32  font_size;     // 0 = default
+	u32  text_align;    // TextAlign
+	f32  border_width;  // 0 = default
+	f32  radius;        // corner radius, 0 = default
+	u32  sketch_off;    // NODE_SKETCH: "x,y x,y ..." in Diagram.text, 0..1000 across the node box
+	u32  sketch_len;
 };
 
 typedef struct Vec2f Vec2f;
@@ -161,6 +226,21 @@ struct DiagramEdge {
 	f32   msg_y;        // sequence messages (EDGE_MESSAGE / EDGE_REPLY / between lifelines): world y
 	u32   doc_off;      // documentation in Diagram.text
 	u32   doc_len;
+
+	// NOTE: style, appended (zero = what the kind says)
+	u32   src_head;     // EdgeHead
+	u32   dst_head;
+	u32   line_style;   // LineStyle
+	f32   width;        // line width, 0 = default
+};
+
+// NOTE: an edge's look with the kind's defaults filled in
+typedef struct EdgeStyle EdgeStyle;
+struct EdgeStyle {
+	u32 src_head;
+	u32 dst_head;
+	u32 line;  // LINE_SOLID / LINE_DASHED / LINE_DOTTED
+	f32 width; // world units
 };
 
 typedef struct TagState TagState;
@@ -243,6 +323,12 @@ struct Diagram {
 	char             undo_what[96];   // what the last undo / redo changed ("moved 3 nodes")
 	u32              redo_count;
 
+	//- transient: where each edge end sits along its node side (diagram_update_slots), 2 per edge
+	f32             *end_slot;
+	u64              slot_sig;
+	u32              slot_epoch;
+	u32              route_epoch;     // bumped by the app every frame: slots are checked once per epoch
+
 	//- stats for profiler view
 	u32              visible_nodes;
 	u32              visible_edges;
@@ -260,6 +346,14 @@ internal const char *port_side_name(u32 port);
 internal b32         node_kind_is_lifeline(u32 kind);
 internal b32         edge_kind_is_message(u32 kind);
 internal b32         diagram_edge_is_message(Diagram *d, s32 edge_index);
+internal const char *node_shape_name(u32 shape);
+internal const char *text_align_name(u32 align);
+internal const char *edge_head_name(u32 head);
+internal const char *line_style_name(u32 style);
+internal s32         node_shape_parse(const char *name);
+internal s32         edge_head_parse(const char *name);
+internal EdgeStyle   edge_style(DiagramEdge *e);
+internal b32         node_kind_is_drawing(u32 kind); // shape / point / sketch: no header, no sections
 
 //- lifecycle
 internal void diagram_init(Arena *arena, Diagram *d);
@@ -277,6 +371,7 @@ internal s32  diagram_add_member(Diagram *d, s32 section_index, char vis, const 
 internal void diagram_delete_member(Diagram *d, s32 member_index);
 internal s32  diagram_add_edge(Diagram *d, s32 src, s32 dst, EdgeKind kind, const char *label);
 internal void diagram_delete_edge(Diagram *d, s32 edge_index);
+internal void diagram_prune_point(Diagram *d, s32 node_index); // a point no line uses is deleted
 internal void diagram_set_parent(Diagram *d, s32 child, s32 parent);
 internal void diagram_move_node(Diagram *d, s32 node_index, f32 dx, f32 dy); // moves container children too
 internal s32  diagram_find_node_by_key(Diagram *d, const char *key);

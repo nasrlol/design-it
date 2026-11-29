@@ -7,16 +7,27 @@
 
 typedef struct StrBuf StrBuf;
 struct StrBuf {
-	char *data;
-	u64   size;
-	u64   cap;
+	char     *data;
+	u64       size;
+	u64       cap;
+	DslMarks *marks; // optional: who owns the text from each offset on (the Source view's line map)
 };
 
 internal void strbuf_init(Arena *arena, StrBuf *b, u64 cap)
 {
 	b->data = PushArray(arena, char, cap);
-	b->size = 0;
-	b->cap  = cap;
+	b->size  = 0;
+	b->cap   = cap;
+	b->marks = NULL;
+}
+
+internal void strbuf_mark(StrBuf *b, u32 kind, s32 index, s32 node)
+{
+	DslMarks *m = b->marks;
+	if(!m) return;
+	if(m->count > 0 && m->items[m->count - 1].offset == b->size) --m->count; // nothing written since: replace
+	if(m->count >= m->cap) return;
+	m->items[m->count++] = DslMark{b->size, kind, index, node};
 }
 
 internal void strbuf_fmt(StrBuf *b, const char *fmt, ...)
@@ -139,8 +150,11 @@ internal b32 diagram_load_binary(Diagram *d, const char *path)
 	}
 	b32 v1 = (hdr.v1.version == 1);
 	if(!v1) {
+		// NOTE: new fields are only ever appended to the node / edge structs, so records written by
+		// an older build (smaller) load with the new fields zero, which means "default"
 		if(fread((u8 *)&hdr + sizeof(hdr.v1), sizeof(hdr) - sizeof(hdr.v1), 1, f) != 1 ||
-		   hdr.node_size != sizeof(DiagramNode) || hdr.edge_size != sizeof(DiagramEdge) || hdr.text_size > d->text_cap) {
+		   hdr.node_size == 0 || hdr.edge_size == 0 ||
+		   hdr.node_size > sizeof(DiagramNode) || hdr.edge_size > sizeof(DiagramEdge) || hdr.text_size > d->text_cap) {
 			fclose(f);
 			return false;
 		}
@@ -192,8 +206,14 @@ internal b32 diagram_load_binary(Diagram *d, const char *path)
 		}
 		scratch_end(&scratch);
 	} else {
-		if(d->node_count && fread(d->nodes, sizeof(DiagramNode), d->node_count, f) != d->node_count) ok = false;
-		if(d->edge_count && fread(d->edges, sizeof(DiagramEdge), d->edge_count, f) != d->edge_count) ok = false;
+		for(u32 i = 0; ok && i < d->node_count; ++i) {
+			MemSetZero(&d->nodes[i], sizeof(DiagramNode));
+			if(fread(&d->nodes[i], hdr.node_size, 1, f) != 1) ok = false;
+		}
+		for(u32 i = 0; ok && i < d->edge_count; ++i) {
+			MemSetZero(&d->edges[i], sizeof(DiagramEdge));
+			if(fread(&d->edges[i], hdr.edge_size, 1, f) != 1) ok = false;
+		}
 	}
 	if(ok && d->section_count && fread(d->sections, sizeof(NodeSection), d->section_count, f) != d->section_count) ok = false;
 	if(ok && d->member_count && fread(d->members, sizeof(NodeMember), d->member_count, f) != d->member_count) ok = false;
@@ -215,11 +235,17 @@ internal b32 diagram_load_binary(Diagram *d, const char *path)
 	for(u32 i = 0; i < d->node_count; ++i) {
 		d->nodes[i].selected = false;
 		if(d->nodes[i].kind >= NODE_KIND_COUNT) d->nodes[i].kind = NODE_STRUCT;
+		if(d->nodes[i].shape >= SHAPE_COUNT) d->nodes[i].shape = SHAPE_RECT;
+		if(d->nodes[i].text_align >= TEXT_ALIGN_COUNT) d->nodes[i].text_align = TEXT_ALIGN_AUTO;
+		if((u64)d->nodes[i].sketch_off + d->nodes[i].sketch_len > d->text_size) d->nodes[i].sketch_off = d->nodes[i].sketch_len = 0;
 	}
 	for(u32 i = 0; i < d->edge_count; ++i) {
 		d->edges[i].selected = false;
 		if(d->edges[i].waypoint_count > DIAGRAM_MAX_WAYPOINTS) d->edges[i].waypoint_count = 0;
 		if(d->edges[i].kind >= EDGE_KIND_COUNT) d->edges[i].kind = EDGE_ASSOCIATION;
+		if(d->edges[i].src_head >= EDGE_HEAD_COUNT) d->edges[i].src_head = HEAD_DEFAULT;
+		if(d->edges[i].dst_head >= EDGE_HEAD_COUNT) d->edges[i].dst_head = HEAD_DEFAULT;
+		if(d->edges[i].line_style >= LINE_STYLE_COUNT) d->edges[i].line_style = LINE_DEFAULT;
 	}
 
 	d->live_nodes = 0;
@@ -282,12 +308,49 @@ internal void dsl_emit_doc(StrBuf *b, String8 doc, u32 indent)
 	strbuf_fmt(b, "\"\"\"\n");
 }
 
+// NOTE: the mermaid er spelling of a crow's foot end, NULL when there is none. the left end reads
+// outward-in ("|o"), the right one inward-out ("o|")
+internal const char *dsl_er_side(u32 head, b32 left)
+{
+	switch(head) {
+		case HEAD_ONLY_ONE:  return "||";
+		case HEAD_ZERO_ONE:  return left ? "|o" : "o|";
+		case HEAD_ONE_MANY:  return left ? "}|" : "|{";
+		case HEAD_ZERO_MANY: return left ? "}o" : "o{";
+	}
+	return NULL;
+}
+
+internal u32 dsl_er_head(const char *two, b32 left)
+{
+	if(two[0] == '|' && two[1] == '|') return HEAD_ONLY_ONE;
+	if(left ? (two[0] == '|' && two[1] == 'o') : (two[0] == 'o' && two[1] == '|')) return HEAD_ZERO_ONE;
+	if(left ? (two[0] == '}' && two[1] == '|') : (two[0] == '|' && two[1] == '{')) return HEAD_ONE_MANY;
+	if(left ? (two[0] == '}' && two[1] == 'o') : (two[0] == 'o' && two[1] == '{')) return HEAD_ZERO_MANY;
+	return HEAD_DEFAULT;
+}
+
+// NOTE: "||--o{" / "}o..||" at p: the two ends and solid / dashed. false if it is not one
+internal b32 dsl_er_operator(const char *p, u32 *left, u32 *right, b32 *dashed, u32 *length)
+{
+	if(strlen(p) < 6) return false;
+	b32 solid = p[2] == '-' && p[3] == '-', dots = p[2] == '.' && p[3] == '.';
+	if(!solid && !dots) return false;
+	u32 l = dsl_er_head(p, true), r = dsl_er_head(p + 4, false);
+	if(!l || !r) return false;
+	if(p[6] && p[6] != ' ' && p[6] != '\t') return false;
+	*left = l; *right = r; *dashed = dots; *length = 6;
+	return true;
+}
+
 // NOTE: include == NULL emits every node, otherwise only flagged ones (a copy of the selection)
 internal void dsl_emit_node(StrBuf *b, Diagram *d, s32 idx, u32 indent, const b8 *include)
 {
 	DiagramNode *n = &d->nodes[idx];
+	strbuf_mark(b, DSL_OWNER_NODE, idx, idx);
 	dsl_indent(b, indent);
-	strbuf_fmt(b, "%s ", node_kind_name(n->kind));
+	// NOTE: a shape writes its shape as the kind word: ellipse "Start"
+	strbuf_fmt(b, "%s ", n->kind == NODE_SHAPE ? node_shape_name(n->shape) : node_kind_name(n->kind));
 	dsl_emit_quoted(b, n->name);
 	strbuf_fmt(b, " id=%s", n->key);
 	if(n->stereotype[0]) { strbuf_fmt(b, " stereo="); dsl_emit_quoted(b, n->stereotype); }
@@ -298,12 +361,22 @@ internal void dsl_emit_node(StrBuf *b, Diagram *d, s32 idx, u32 indent, const b8
 	if(n->manual_size || n->kind == NODE_MODULE) strbuf_fmt(b, " w=%.0f h=%.0f", n->w, n->h);
 	if(n->collapsed) strbuf_fmt(b, " collapsed=1");
 	if(n->pinned)    strbuf_fmt(b, " pinned=1");
+	{
+		u32 border_default = (n->kind == NODE_MODULE || n->kind == NODE_INTERFACE) ? BORDER_DASHED : BORDER_SOLID;
+		if(n->border_style != border_default && n->border_style < BORDER_STYLE_COUNT) strbuf_fmt(b, " border=%s", border_style_name(n->border_style));
+	}
+	if(n->fill)                 strbuf_fmt(b, " fill=#%08X", n->fill);
+	if(n->text_color)           strbuf_fmt(b, " textcolor=#%08X", n->text_color);
+	if(n->font_size > 0.0f)     strbuf_fmt(b, " font=%g", n->font_size);
+	if(n->text_align)           strbuf_fmt(b, " align=%s", text_align_name(n->text_align));
+	if(n->border_width > 0.0f)  strbuf_fmt(b, " stroke=%g", n->border_width);
+	if(n->radius > 0.0f)        strbuf_fmt(b, " radius=%g", n->radius);
 
 	b32 has_children = false;
 	for(u32 j = 0; j < d->node_count; ++j) {
 		if(d->nodes[j].alive && d->nodes[j].parent == idx && (!include || include[j])) { has_children = true; break; }
 	}
-	if(n->first_section < 0 && !n->note[0] && !n->doc_len && !has_children) {
+	if(n->first_section < 0 && !n->note[0] && !n->doc_len && !n->sketch_len && !has_children) {
 		strbuf_fmt(b, "\n");
 		return;
 	}
@@ -315,14 +388,29 @@ internal void dsl_emit_node(StrBuf *b, Diagram *d, s32 idx, u32 indent, const b8
 		strbuf_fmt(b, "\n");
 	}
 	dsl_emit_doc(b, diagram_doc(d, n->doc_off, n->doc_len), indent + 1);
+	if(n->sketch_len) {
+		// NOTE: a stroke's points, a few dozen per line so the lines stay short
+		String8 pts = diagram_doc(d, n->sketch_off, n->sketch_len);
+		u64 at = 0;
+		while(at < pts.size) {
+			u64 end = Min(at + 360, pts.size);
+			while(end < pts.size && pts.data[end] != ' ') ++end;
+			dsl_indent(b, indent + 1);
+			strbuf_fmt(b, "points \"%.*s\"\n", (int)(end - at), pts.data + at);
+			at = end;
+			while(at < pts.size && pts.data[at] == ' ') ++at;
+		}
+	}
 	for(s32 s = n->first_section; s >= 0; s = d->sections[s].next) {
 		NodeSection *sec = &d->sections[s];
+		strbuf_mark(b, DSL_OWNER_SECTION, s, idx);
 		dsl_indent(b, indent + 1);
 		strbuf_fmt(b, "section ");
 		dsl_emit_quoted(b, sec->title);
 		strbuf_fmt(b, "%s {\n", sec->collapsed ? " collapsed=1" : "");
 		for(s32 m = sec->first_member; m >= 0; m = d->members[m].next) {
 			NodeMember *mem = &d->members[m];
+			strbuf_mark(b, DSL_OWNER_MEMBER, m, idx);
 			dsl_indent(b, indent + 2);
 			if(mem->visibility) strbuf_fmt(b, "%c ", mem->visibility);
 			strbuf_fmt(b, "%s", mem->name);
@@ -330,14 +418,17 @@ internal void dsl_emit_node(StrBuf *b, Diagram *d, s32 idx, u32 indent, const b8
 			if(mem->badge[0]) strbuf_fmt(b, " [%s]", mem->badge);
 			strbuf_fmt(b, "\n");
 		}
+		strbuf_mark(b, DSL_OWNER_SECTION, s, idx);
 		dsl_indent(b, indent + 1);
 		strbuf_fmt(b, "}\n");
+		strbuf_mark(b, DSL_OWNER_NODE, idx, idx);
 	}
 	if(has_children) {
 		for(u32 j = 0; j < d->node_count; ++j) {
 			if(d->nodes[j].alive && d->nodes[j].parent == idx && (!include || include[j])) dsl_emit_node(b, d, (s32)j, indent + 1, include);
 		}
 	}
+	strbuf_mark(b, DSL_OWNER_NODE, idx, idx);
 	dsl_indent(b, indent);
 	strbuf_fmt(b, "}\n");
 }
@@ -345,7 +436,12 @@ internal void dsl_emit_node(StrBuf *b, Diagram *d, s32 idx, u32 indent, const b8
 internal void dsl_emit_edge(StrBuf *b, Diagram *d, s32 index)
 {
 	DiagramEdge *e = &d->edges[index];
-	strbuf_fmt(b, "%s %s %s", d->nodes[e->src].key, edge_kind_symbol(e->kind), d->nodes[e->dst].key);
+	strbuf_mark(b, DSL_OWNER_EDGE, index, -1);
+	// NOTE: er lines read like mermaid: "customer ||--o{ order"
+	const char *er_left = dsl_er_side(e->src_head, true), *er_right = dsl_er_side(e->dst_head, false);
+	b32 er = e->kind == EDGE_LINK && er_left && er_right && (e->line_style == LINE_DEFAULT || e->line_style == LINE_SOLID || e->line_style == LINE_DASHED);
+	if(er) strbuf_fmt(b, "%s %s%s%s %s", d->nodes[e->src].key, er_left, e->line_style == LINE_DASHED ? ".." : "--", er_right, d->nodes[e->dst].key);
+	else   strbuf_fmt(b, "%s %s %s", d->nodes[e->src].key, edge_kind_symbol(e->kind), d->nodes[e->dst].key);
 	if(e->label[0]) { strbuf_fmt(b, " : "); dsl_emit_quoted(b, e->label); }
 	if(e->src_mult[0] || e->dst_mult[0]) strbuf_fmt(b, " [%s -> %s]", e->src_mult, e->dst_mult);
 	if(e->routing != ROUTE_AUTO) strbuf_fmt(b, " route=%s", edge_routing_name(e->routing));
@@ -354,6 +450,10 @@ internal void dsl_emit_edge(StrBuf *b, Diagram *d, s32 index)
 	if(e->tag[0]) strbuf_fmt(b, " tag=%s", e->tag);
 	if(e->color)  strbuf_fmt(b, " color=#%08X", e->color);
 	if(diagram_edge_is_message(d, index)) strbuf_fmt(b, " y=%.0f", e->msg_y);
+	if(!er && e->src_head)   strbuf_fmt(b, " start=%s", edge_head_name(e->src_head));
+	if(!er && e->dst_head)   strbuf_fmt(b, " end=%s", edge_head_name(e->dst_head));
+	if(!er && e->line_style) strbuf_fmt(b, " line=%s", line_style_name(e->line_style));
+	if(e->width > 0.0f)      strbuf_fmt(b, " width=%g", e->width);
 	if(e->waypoint_count) {
 		strbuf_fmt(b, " via=");
 		for(u32 w = 0; w < e->waypoint_count; ++w) strbuf_fmt(b, "%s%.0f,%.0f", w ? ";" : "", e->waypoints[w].x, e->waypoints[w].y);
@@ -368,11 +468,13 @@ internal void dsl_emit_edge(StrBuf *b, Diagram *d, s32 index)
 	}
 }
 
-internal String8 dsl_emit(Arena *arena, Diagram *d, const b8 *include, b32 header)
+internal String8 dsl_emit(Arena *arena, Diagram *d, const b8 *include, b32 header, DslMarks *marks = NULL)
 {
 	StrBuf b;
 	strbuf_init(arena, &b, MiB(1) + (u64)d->text_size * 2);
+	b.marks = marks;
 	if(header) {
+		strbuf_mark(&b, DSL_OWNER_DIAGRAM, -1, -1);
 		strbuf_fmt(&b, "diagram ");
 		dsl_emit_quoted(&b, d->title);
 		strbuf_fmt(&b, " routing=%s", edge_routing_name(d->default_routing));
@@ -381,6 +483,7 @@ internal String8 dsl_emit(Arena *arena, Diagram *d, const b8 *include, b32 heade
 		if(d->repo_root[0]) { strbuf_fmt(&b, " root="); dsl_emit_quoted(&b, d->repo_root); }
 		strbuf_fmt(&b, "\n");
 		dsl_emit_doc(&b, diagram_doc(d, d->doc_off, d->doc_len), 0);
+		strbuf_mark(&b, DSL_OWNER_NONE, -1, -1);
 		strbuf_fmt(&b, "\n");
 	}
 	for(u32 i = 0; i < d->node_count; ++i) {
@@ -393,7 +496,7 @@ internal String8 dsl_emit(Arena *arena, Diagram *d, const b8 *include, b32 heade
 	for(u32 i = 0; i < d->edge_count; ++i) {
 		DiagramEdge *e = &d->edges[i];
 		if(!e->alive || (include && (!include[e->src] || !include[e->dst]))) continue;
-		if(first_edge) { strbuf_fmt(&b, "\n"); first_edge = false; }
+		if(first_edge) { strbuf_mark(&b, DSL_OWNER_NONE, -1, -1); strbuf_fmt(&b, "\n"); first_edge = false; }
 		dsl_emit_edge(&b, d, (s32)i);
 	}
 	return ToString8Size((u8 *)b.data, b.size);
@@ -402,6 +505,28 @@ internal String8 dsl_emit(Arena *arena, Diagram *d, const b8 *include, b32 heade
 internal String8 diagram_to_dsl(Arena *arena, Diagram *d)
 {
 	return dsl_emit(arena, d, NULL, true);
+}
+
+internal String8 diagram_to_dsl_marked(Arena *arena, Diagram *d, DslMarks *out)
+{
+	u32 cap = 2 * (d->node_count + d->section_count + d->member_count + d->edge_count) + 8;
+	out->items = PushArray(arena, DslMark, cap);
+	out->count = 0;
+	out->cap   = cap;
+	return dsl_emit(arena, d, NULL, true, out);
+}
+
+internal DslMark dsl_mark_at(DslMarks *marks, u64 offset)
+{
+	DslMark result = {0, DSL_OWNER_NONE, -1, -1};
+	u32 lo = 0, hi = marks->count;
+	while(lo < hi) { // last mark with offset <= the given one
+		u32 mid = (lo + hi) / 2;
+		if(marks->items[mid].offset <= offset) lo = mid + 1;
+		else hi = mid;
+	}
+	if(lo > 0) result = marks->items[lo - 1];
+	return result;
 }
 
 // NOTE: the selected nodes, everything inside selected modules, and the edges among them. what the
@@ -699,6 +824,22 @@ internal b32 dsl_parse(Diagram *d, String8 text, b32 append, b32 *out_has_positi
 			continue;
 		}
 
+		if(!strcmp(first, "points") && node_depth > 0 && *dsl_skip_ws(after) == '"') {
+			s32 ni = node_stack[node_depth - 1];
+			char more[1024];
+			dsl_read_quoted(after, more, sizeof(more));
+			String8 old_pts = diagram_doc(d, d->nodes[ni].sketch_off, d->nodes[ni].sketch_len);
+			u64   size = old_pts.size + 1 + strlen(more);
+			char *all  = PushArray(scratch.arena, char, size + 1);
+			MemCpy(all, old_pts.data, old_pts.size);
+			u64 n = old_pts.size;
+			if(n) all[n++] = ' ';
+			MemCpy(all + n, more, strlen(more));
+			n += strlen(more);
+			diagram_set_doc(d, &d->nodes[ni].sketch_off, &d->nodes[ni].sketch_len, all, n);
+			continue;
+		}
+
 		if(!strcmp(first, "note") && node_depth > 0 && *dsl_skip_ws(after) == '"') {
 			DiagramNode *cur = &d->nodes[node_stack[node_depth - 1]];
 			dsl_read_quoted(after, cur->note, sizeof(cur->note));
@@ -706,6 +847,9 @@ internal b32 dsl_parse(Diagram *d, String8 text, b32 append, b32 *out_has_positi
 		}
 
 		s32 nkind = dsl_match_node_kind(first);
+		// NOTE: "diamond \"Ok?\"" is a shape node (the quote tells it from an edge from a node keyed diamond)
+		s32 as_shape = (nkind < 0 && *dsl_skip_ws(after) == '"') ? node_shape_parse(first) : -1;
+		if(as_shape >= 0) nkind = NODE_SHAPE;
 		if(nkind >= 0) {
 			char name[80] = {};
 			after = dsl_read_quoted(after, name, sizeof(name));
@@ -714,6 +858,7 @@ internal b32 dsl_parse(Diagram *d, String8 text, b32 append, b32 *out_has_positi
 			++created;
 			DiagramNode *nd = &d->nodes[idx];
 			if(node_depth > 0) nd->parent = node_stack[node_depth - 1];
+			if(as_shape >= 0) nd->shape = (u32)as_shape;
 
 			b32  open_brace = false;
 			const char *q   = after;
@@ -745,7 +890,21 @@ internal b32 dsl_parse(Diagram *d, String8 text, b32 append, b32 *out_has_positi
 				else if(!strcmp(key, "collapsed")) nd->collapsed = atoi(tok) != 0;
 				else if(!strcmp(key, "pinned"))    nd->pinned = atoi(tok) != 0;
 				else if(!strcmp(key, "color"))     nd->color = dsl_parse_color(tok);
+				else if(!strcmp(key, "fill"))      nd->fill = dsl_parse_color(tok);
+				else if(!strcmp(key, "textcolor")) nd->text_color = dsl_parse_color(tok);
+				else if(!strcmp(key, "font"))      nd->font_size = Clamp((f32)atof(tok), 0.0f, 200.0f);
+				else if(!strcmp(key, "stroke"))    nd->border_width = Clamp((f32)atof(tok), 0.0f, 40.0f);
+				else if(!strcmp(key, "radius"))    nd->radius = Clamp((f32)atof(tok), 0.0f, 400.0f);
+				else if(!strcmp(key, "shape"))     { s32 sh = node_shape_parse(tok); if(sh >= 0) nd->shape = (u32)sh; }
+				else if(!strcmp(key, "align")) {
+					for(u32 i = 0; i < TEXT_ALIGN_COUNT; ++i) if(!strcasecmp(tok, diagram_text_align_names[i])) nd->text_align = i;
+				}
+				else if(!strcmp(key, "border")) {
+					for(u32 i = 0; i < BORDER_STYLE_COUNT; ++i) if(!strcasecmp(tok, diagram_border_style_names[i])) nd->border_style = i;
+				}
+				else if(!strcmp(key, "points"))    diagram_set_doc(d, &d->nodes[idx].sketch_off, &d->nodes[idx].sketch_len, tok, strlen(tok));
 			}
+			if(nd->kind == NODE_SHAPE || nd->kind == NODE_POINT) diagram_measure_node(d, idx);
 			// NOTE: a lifeline's height is derived from its messages, w / h only pin the width
 			if(node_kind_is_lifeline(nd->kind)) nd->manual_size = false;
 			if(open_brace && node_depth < ArrayCount(node_stack)) {
@@ -756,8 +915,17 @@ internal b32 dsl_parse(Diagram *d, String8 text, b32 append, b32 *out_has_positi
 
 		// otherwise try edge: src_key <sym> dst_key [: "label"] [m1 -> m2] [key=value ...] [{ doc }]
 		char sym[16] = {}, dst_key[64] = {};
-		const char *p2 = dsl_read_quoted(after, sym, sizeof(sym));
-		s32 ekind = dsl_match_edge_sym(sym);
+		u32 er_left = 0, er_right = 0, er_len = 0;
+		b32 er_dashed = false;
+		const char *p2 = NULL;
+		s32 ekind = -1;
+		if(dsl_er_operator(dsl_skip_ws(after), &er_left, &er_right, &er_dashed, &er_len)) {
+			ekind = EDGE_LINK;
+			p2    = dsl_skip_ws(after) + er_len;
+		} else {
+			p2    = dsl_read_quoted(after, sym, sizeof(sym));
+			ekind = dsl_match_edge_sym(sym);
+		}
 		if(ekind >= 0) {
 			const char *p3 = dsl_read_quoted(p2, dst_key, sizeof(dst_key));
 			s32 src = -1, dst = -1;
@@ -774,6 +942,7 @@ internal b32 dsl_parse(Diagram *d, String8 text, b32 append, b32 *out_has_positi
 				s32 ei = diagram_add_edge(d, src, dst, (EdgeKind)ekind, "");
 				if(ei >= 0) {
 					DiagramEdge *ed = &d->edges[ei];
+					if(er_left) { ed->src_head = er_left; ed->dst_head = er_right; ed->line_style = er_dashed ? LINE_DASHED : LINE_DEFAULT; }
 					const char *q = dsl_skip_ws(p3);
 					if(*q == ':') q = dsl_read_quoted(q + 1, ed->label, sizeof(ed->label));
 					q = dsl_skip_ws(q);
@@ -805,6 +974,12 @@ internal b32 dsl_parse(Diagram *d, String8 text, b32 append, b32 *out_has_positi
 						else if(!strcmp(key, "from"))  ed->src_port = dsl_parse_port(tok);
 						else if(!strcmp(key, "to"))    ed->dst_port = dsl_parse_port(tok);
 						else if(!strcmp(key, "y"))     ed->msg_y = (f32)atof(tok);
+						else if(!strcmp(key, "start")) { s32 h = edge_head_parse(tok); if(h >= 0) ed->src_head = (u32)h; }
+						else if(!strcmp(key, "end"))   { s32 h = edge_head_parse(tok); if(h >= 0) ed->dst_head = (u32)h; }
+						else if(!strcmp(key, "width")) ed->width = Clamp((f32)atof(tok), 0.0f, 40.0f);
+						else if(!strcmp(key, "line")) {
+							for(u32 i = 0; i < LINE_STYLE_COUNT; ++i) if(!strcasecmp(tok, diagram_line_style_names[i])) ed->line_style = i;
+						}
 						else if(!strcmp(key, "via")) {
 							ed->waypoint_count = 0;
 							const char *v = tok;
@@ -936,6 +1111,163 @@ internal void svg_escape_n(StrBuf *b, String8 s)
 	}
 }
 
+internal void svg_color(char *out, u32 cap, u32 rgba);
+internal void svg_escape(StrBuf *b, const char *s);
+
+// NOTE: the same heads as the canvas (draw_edge_head): tip on the node, out back along the line
+internal void svg_edge_head(StrBuf *b, u32 head, Vec2f tip, Vec2f out, const char *ec, const char *bg)
+{
+	Vec2f n = {-out.y, out.x};
+	f32   len = 11.0f, hw = 5.5f;
+	Vec2f t  = {tip.x + out.x * len, tip.y + out.y * len};
+	Vec2f b1 = {t.x + n.x * hw, t.y + n.y * hw}, b2 = {t.x - n.x * hw, t.y - n.y * hw};
+	#define SVG_LINE(ax, ay, bx, by) strbuf_fmt(b, "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"%s\" stroke-width=\"1.4\"/>\n", (ax), (ay), (bx), (by), ec)
+	switch(head) {
+		case HEAD_ARROW:
+			strbuf_fmt(b, "<polyline points=\"%.1f,%.1f %.1f,%.1f %.1f,%.1f\" fill=\"none\" stroke=\"%s\" stroke-width=\"1.4\"/>\n", b1.x, b1.y, tip.x, tip.y, b2.x, b2.y, ec);
+			break;
+		case HEAD_FILLED: case HEAD_TRIANGLE:
+			strbuf_fmt(b, "<polygon points=\"%.1f,%.1f %.1f,%.1f %.1f,%.1f\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1.2\"/>\n", tip.x, tip.y, b1.x, b1.y, b2.x, b2.y, head == HEAD_TRIANGLE ? bg : ec, ec);
+			break;
+		case HEAD_DIAMOND: case HEAD_ODIAMOND: {
+			Vec2f m = {tip.x + out.x * 7.0f, tip.y + out.y * 7.0f}, e = {tip.x + out.x * 14.0f, tip.y + out.y * 14.0f};
+			strbuf_fmt(b, "<polygon points=\"%.1f,%.1f %.1f,%.1f %.1f,%.1f %.1f,%.1f\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1.2\"/>\n",
+			           tip.x, tip.y, m.x + n.x * hw, m.y + n.y * hw, e.x, e.y, m.x - n.x * hw, m.y - n.y * hw, head == HEAD_ODIAMOND ? bg : ec, ec);
+		} break;
+		case HEAD_CIRCLE: case HEAD_DOT:
+			strbuf_fmt(b, "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"4\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1.3\"/>\n", tip.x + out.x * 4.0f, tip.y + out.y * 4.0f, head == HEAD_DOT ? ec : bg, ec);
+			break;
+		case HEAD_ONE: case HEAD_ONLY_ONE: case HEAD_ZERO_ONE:
+		case HEAD_MANY: case HEAD_ONE_MANY: case HEAD_ZERO_MANY: {
+			f32 bar = 6.5f, at;
+			b32 many = (head == HEAD_MANY || head == HEAD_ONE_MANY || head == HEAD_ZERO_MANY);
+			if(many) {
+				Vec2f f = {tip.x + out.x * 12.0f, tip.y + out.y * 12.0f};
+				SVG_LINE(f.x, f.y, tip.x + n.x * bar, tip.y + n.y * bar);
+				SVG_LINE(f.x, f.y, tip.x - n.x * bar, tip.y - n.y * bar);
+				SVG_LINE(f.x, f.y, tip.x, tip.y);
+				at = 16.0f;
+			} else {
+				Vec2f c = {tip.x + out.x * 7.0f, tip.y + out.y * 7.0f};
+				SVG_LINE(c.x + n.x * bar, c.y + n.y * bar, c.x - n.x * bar, c.y - n.y * bar);
+				at = 12.0f;
+			}
+			if(head == HEAD_ONLY_ONE || head == HEAD_ONE_MANY) {
+				Vec2f c = {tip.x + out.x * at, tip.y + out.y * at};
+				SVG_LINE(c.x + n.x * bar, c.y + n.y * bar, c.x - n.x * bar, c.y - n.y * bar);
+			} else if(head == HEAD_ZERO_ONE || head == HEAD_ZERO_MANY) {
+				strbuf_fmt(b, "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"4.2\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1.3\"/>\n", tip.x + out.x * (at + 4.2f), tip.y + out.y * (at + 4.2f), bg, ec);
+			}
+		} break;
+	}
+	#undef SVG_LINE
+}
+
+// NOTE: shapes and sketches. text wraps on a character estimate (svg has no wrapping of its own)
+internal void svg_drawing_node(StrBuf *b, Diagram *d, DiagramNode *n, const u32 *colors)
+{
+	char fill[16], line[16], txt[16];
+	svg_color(fill, sizeof(fill), n->fill ? n->fill : colors[1]);
+	svg_color(line, sizeof(line), n->color ? n->color : colors[11]);
+	svg_color(txt,  sizeof(txt),  n->text_color ? n->text_color : colors[10]);
+	f32 sw = n->border_width > 0.0f ? n->border_width : 1.4f;
+	f32 x0 = n->x, y0 = n->y, x1 = n->x + n->w, y1 = n->y + n->h, cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+	const char *dash = n->border_style == BORDER_DASHED ? " stroke-dasharray=\"6 4\"" : "";
+	if(n->kind == NODE_SKETCH) {
+		String8 pts = diagram_doc(d, n->sketch_off, n->sketch_len);
+		strbuf_fmt(b, "<polyline fill=\"none\" stroke=\"%s\" stroke-width=\"%.1f\" stroke-linecap=\"round\" stroke-linejoin=\"round\" points=\"", line, n->border_width > 0.0f ? n->border_width : 2.0f);
+		const char *at = (const char *)pts.data, *end = at + pts.size;
+		while(at < end) {
+			char *next = NULL;
+			f32 x = strtof(at, &next);
+			if(!next || next == at || *next != ',') break;
+			at = next + 1;
+			f32 y = strtof(at, &next);
+			if(!next || next == at) break;
+			at = next;
+			while(at < end && *at == ' ') ++at;
+			strbuf_fmt(b, "%.1f,%.1f ", x0 + x * 0.001f * n->w, y0 + y * 0.001f * n->h);
+		}
+		strbuf_fmt(b, "\"/>\n");
+		return;
+	}
+	#define SVG_STYLE "fill=\"%s\" stroke=\"%s\" stroke-width=\"%.1f\"%s"
+	f32 ix = 12.0f, iy = 8.0f;
+	switch(n->shape) {
+		case SHAPE_RECT: case SHAPE_ROUNDED: {
+			f32 r = n->radius > 0.0f ? n->radius : (n->shape == SHAPE_ROUNDED ? Min(16.0f, n->h * 0.35f) : 0.0f);
+			strbuf_fmt(b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"%.1f\" " SVG_STYLE "/>\n", x0, y0, n->w, n->h, r, fill, line, sw, dash);
+		} break;
+		case SHAPE_ELLIPSE:
+			strbuf_fmt(b, "<ellipse cx=\"%.1f\" cy=\"%.1f\" rx=\"%.1f\" ry=\"%.1f\" " SVG_STYLE "/>\n", cx, cy, n->w * 0.5f, n->h * 0.5f, fill, line, sw, dash);
+			ix = n->w * 0.15f; iy = n->h * 0.15f;
+			break;
+		case SHAPE_CIRCLE:
+			strbuf_fmt(b, "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"%.1f\" " SVG_STYLE "/>\n", cx, cy, Min(n->w, n->h) * 0.5f, fill, line, sw, dash);
+			ix = n->w * 0.15f; iy = n->h * 0.15f;
+			break;
+		case SHAPE_DIAMOND:
+			strbuf_fmt(b, "<polygon points=\"%.1f,%.1f %.1f,%.1f %.1f,%.1f %.1f,%.1f\" " SVG_STYLE "/>\n", cx, y0, x1, cy, cx, y1, x0, cy, fill, line, sw, dash);
+			ix = n->w * 0.25f; iy = n->h * 0.22f;
+			break;
+		case SHAPE_HEXAGON: {
+			f32 k = Min(n->w * 0.18f, n->h * 0.5f);
+			strbuf_fmt(b, "<polygon points=\"%.1f,%.1f %.1f,%.1f %.1f,%.1f %.1f,%.1f %.1f,%.1f %.1f,%.1f\" " SVG_STYLE "/>\n",
+			           x0, cy, x0 + k, y0, x1 - k, y0, x1, cy, x1 - k, y1, x0 + k, y1, fill, line, sw, dash);
+			ix = k * 0.6f + 4.0f;
+		} break;
+		case SHAPE_PARALLELOGRAM: {
+			f32 k = n->w * 0.2f;
+			strbuf_fmt(b, "<polygon points=\"%.1f,%.1f %.1f,%.1f %.1f,%.1f %.1f,%.1f\" " SVG_STYLE "/>\n", x0 + k, y0, x1, y0, x1 - k, y1, x0, y1, fill, line, sw, dash);
+			ix = n->w * 0.12f + 4.0f;
+		} break;
+		case SHAPE_CYLINDER: {
+			f32 ry = Min(n->h * 0.12f, 14.0f), rx = n->w * 0.5f;
+			strbuf_fmt(b, "<path d=\"M %.1f %.1f L %.1f %.1f A %.1f %.1f 0 0 0 %.1f %.1f L %.1f %.1f\" " SVG_STYLE "/>\n",
+			           x0, y0 + ry, x0, y1 - ry, rx, ry, x1, y1 - ry, x1, y0 + ry, fill, line, sw, dash);
+			strbuf_fmt(b, "<ellipse cx=\"%.1f\" cy=\"%.1f\" rx=\"%.1f\" ry=\"%.1f\" " SVG_STYLE "/>\n", cx, y0 + ry, rx, ry, fill, line, sw, dash);
+			iy = ry * 2.0f + 2.0f;
+		} break;
+		case SHAPE_TEXT:
+			if(n->fill) strbuf_fmt(b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"%.1f\" fill=\"%s\"/>\n", x0, y0, n->w, n->h, n->radius, fill);
+			ix = 4.0f; iy = 3.0f;
+			break;
+	}
+	#undef SVG_STYLE
+
+	// text, wrapped by an estimate of the character width
+	f32 fs = n->font_size > 0.0f ? n->font_size : 12.0f;
+	f32 lh = fs * 1.3f;
+	u32 cols = (u32)Max((n->w - ix * 2.0f) / (fs * 0.62f), 4.0f);
+	char lines[16][96];
+	u32  count = 0;
+	const char *at = n->name;
+	while(*at && count < ArrayCount(lines)) {
+		while(*at == ' ') ++at;
+		u32 len = (u32)strlen(at), take = Min(len, cols);
+		if(take < len) { u32 back = take; while(back > 0 && at[back] != ' ') --back; if(back > 0) take = back; }
+		take = Min(take, (u32)sizeof(lines[0]) - 1);
+		MemCpy(lines[count], at, take);
+		lines[count++][take] = 0;
+		at += take;
+	}
+	u32 align = n->text_align ? n->text_align : TEXT_ALIGN_CENTER;
+	const char *anchor = align == TEXT_ALIGN_LEFT ? "start" : (align == TEXT_ALIGN_RIGHT ? "end" : "middle");
+	f32 tx = align == TEXT_ALIGN_LEFT ? x0 + ix : (align == TEXT_ALIGN_RIGHT ? x1 - ix : cx);
+	f32 ty = cy - (f32)count * lh * 0.5f + lh * 0.75f - (n->note[0] ? lh * 0.4f : 0.0f);
+	for(u32 i = 0; i < count; ++i) {
+		strbuf_fmt(b, "<text x=\"%.1f\" y=\"%.1f\" fill=\"%s\" font-size=\"%.1f\"%s text-anchor=\"%s\">", tx, ty + (f32)i * lh, txt, fs,
+		           n->shape == SHAPE_TEXT ? "" : " font-weight=\"600\"", anchor);
+		svg_escape(b, lines[i]);
+		strbuf_fmt(b, "</text>\n");
+	}
+	if(n->note[0]) {
+		strbuf_fmt(b, "<text x=\"%.1f\" y=\"%.1f\" fill=\"%s\" font-size=\"%.1f\" text-anchor=\"%s\" opacity=\"0.75\">", tx, ty + (f32)count * lh, txt, fs * 0.85f, anchor);
+		svg_escape(b, n->note);
+		strbuf_fmt(b, "</text>\n");
+	}
+}
+
 internal b32 diagram_export_svg(Diagram *d, const char *path, const u32 *colors)
 {
 	ScratchArena scratch = ScratchGet();
@@ -982,35 +1314,20 @@ internal b32 diagram_export_svg(Diagram *d, const char *path, const u32 *colors)
 		if(!e->alive || diagram_edge_hidden(d, (s32)i) || !diagram_edge_route(d, (s32)i, &ep)) continue;
 		char ec[16];
 		svg_color(ec, sizeof(ec), e->color ? e->color : ((e->kind == EDGE_DATAFLOW) ? colors[13] : colors[11]));
-		b32 dashed = (e->kind == EDGE_DEPENDENCY || e->kind == EDGE_IMPLEMENTS || e->kind == EDGE_ASYNC || e->kind == EDGE_REPLY);
-		f32 sw     = (e->kind == EDGE_DATAFLOW) ? 2.2f : 1.4f;
+		EdgeStyle   es   = edge_style(e);
+		f32         sw   = es.width;
+		const char *dash = es.line == LINE_DASHED ? " stroke-dasharray=\"6 4\"" : (es.line == LINE_DOTTED ? " stroke-dasharray=\"1.5 3\" stroke-linecap=\"round\"" : "");
 		if(ep.routing == ROUTE_BEZIER) {
 			strbuf_fmt(&b, "<path d=\"M %.1f %.1f C %.1f %.1f %.1f %.1f %.1f %.1f\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.1f\"%s/>\n",
 			           ep.points[0].x, ep.points[0].y, ep.c0.x, ep.c0.y, ep.c1.x, ep.c1.y, ep.points[1].x, ep.points[1].y,
-			           ec, sw, dashed ? " stroke-dasharray=\"6 4\"" : "");
+			           ec, sw, dash);
 		} else {
 			strbuf_fmt(&b, "<polyline points=\"");
 			for(u32 p = 0; p < ep.point_count; ++p) strbuf_fmt(&b, "%.1f,%.1f ", ep.points[p].x, ep.points[p].y);
-			strbuf_fmt(&b, "\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.1f\"%s/>\n", ec, sw, dashed ? " stroke-dasharray=\"6 4\"" : "");
+			strbuf_fmt(&b, "\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.1f\"%s/>\n", ec, sw, dash);
 		}
-		// Target arrowhead
-		if(e->kind != EDGE_LINK) {
-			Vec2f tip = ep.points[ep.point_count - 1];
-			Vec2f dir = ep.dst_dir;
-			Vec2f side = {-dir.y, dir.x};
-			f32   len = 11.0f, hw = 5.5f;
-			Vec2f b1 = {tip.x - dir.x * len + side.x * hw, tip.y - dir.y * len + side.y * hw};
-			Vec2f b2 = {tip.x - dir.x * len - side.x * hw, tip.y - dir.y * len - side.y * hw};
-			b32   hollow = (e->kind == EDGE_INHERITANCE || e->kind == EDGE_IMPLEMENTS);
-			b32   open   = (e->kind == EDGE_REPLY || e->kind == EDGE_ASSOCIATION || e->kind == EDGE_DEPENDENCY || e->kind == EDGE_BIDIR);
-			if(open) {
-				strbuf_fmt(&b, "<polyline points=\"%.1f,%.1f %.1f,%.1f %.1f,%.1f\" fill=\"none\" stroke=\"%s\" stroke-width=\"1.4\"/>\n",
-				           b1.x, b1.y, tip.x, tip.y, b2.x, b2.y, ec);
-			} else {
-				strbuf_fmt(&b, "<polygon points=\"%.1f,%.1f %.1f,%.1f %.1f,%.1f\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1.2\"/>\n",
-				           tip.x, tip.y, b1.x, b1.y, b2.x, b2.y, hollow ? c_bg : ec, ec);
-			}
-		}
+		svg_edge_head(&b, es.src_head, ep.points[0], ep.src_dir, ec, c_bg);
+		svg_edge_head(&b, es.dst_head, ep.points[ep.point_count - 1], Vec2f{-ep.dst_dir.x, -ep.dst_dir.y}, ec, c_bg);
 		if(e->label[0]) {
 			b32 message = diagram_edge_is_message(d, (s32)i);
 			strbuf_fmt(&b, "<text x=\"%.1f\" y=\"%.1f\" fill=\"%s\" font-size=\"11\" text-anchor=\"%s\">",
@@ -1039,6 +1356,12 @@ internal b32 diagram_export_svg(Diagram *d, const char *path, const u32 *colors)
 			if(n->link[0]) { strbuf_fmt(&b, " ("); svg_escape(&b, n->link); strbuf_fmt(&b, ")"); }
 			if(doc.size) { strbuf_fmt(&b, "\n\n"); svg_escape_n(&b, doc); }
 			strbuf_fmt(&b, "</title>\n");
+		}
+		if(n->kind == NODE_POINT) { strbuf_fmt(&b, "</g>%s\n", url[0] ? "</a>" : ""); continue; }
+		if(n->kind == NODE_SKETCH || n->kind == NODE_SHAPE) {
+			svg_drawing_node(&b, d, n, colors);
+			strbuf_fmt(&b, "</g>%s\n", url[0] ? "</a>" : "");
+			continue;
 		}
 		if(node_kind_is_lifeline(n->kind)) {
 			f32 cx = n->x + n->w * 0.5f;
@@ -1069,8 +1392,11 @@ internal b32 diagram_export_svg(Diagram *d, const char *path, const u32 *colors)
 			continue;
 		}
 		f32 rx = (n->kind == NODE_STATE) ? 14.0f : 0.0f;
-		strbuf_fmt(&b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"%.1f\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1.2\"%s/>\n",
-		           n->x, n->y, n->w, n->h, rx, c_panel, stroke, n->border_style == BORDER_DASHED ? " stroke-dasharray=\"5 3\"" : "");
+		if(n->radius > 0.0f) rx = n->radius;
+		char body[16];
+		if(n->fill) svg_color(body, sizeof(body), n->fill); else snprintf(body, sizeof(body), "%s", c_panel);
+		strbuf_fmt(&b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"%.1f\" fill=\"%s\" stroke=\"%s\" stroke-width=\"%.1f\"%s/>\n",
+		           n->x, n->y, n->w, n->h, rx, body, stroke, n->border_width > 0.0f ? n->border_width : 1.2f, n->border_style == BORDER_DASHED ? " stroke-dasharray=\"5 3\"" : "");
 		strbuf_fmt(&b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"%.1f\" fill=\"%s\"/>\n",
 		           n->x + 1, n->y + 1, n->w - 2, n->header_h - 1, rx, c_hdr);
 		strbuf_fmt(&b, "<text x=\"%.1f\" y=\"%.1f\" fill=\"%s\" font-size=\"12\" font-weight=\"600\">", n->x + 10.0f, n->y + 20.0f, c_txt);
@@ -1102,6 +1428,11 @@ internal b32 diagram_export_svg(Diagram *d, const char *path, const u32 *colors)
 						svg_escape(&b, mem->name);
 						if(mem->type[0]) { strbuf_fmt(&b, " : "); svg_escape(&b, mem->type); }
 						strbuf_fmt(&b, "</text>\n");
+						if(mem->badge[0]) {
+							strbuf_fmt(&b, "<text x=\"%.1f\" y=\"%.1f\" fill=\"%s\" font-size=\"9\" text-anchor=\"end\">", n->x + n->w - 8.0f, y + 14.0f, c_dim);
+							svg_escape(&b, mem->badge);
+							strbuf_fmt(&b, "</text>\n");
+						}
 						y += 20.0f;
 					}
 					y += 4.0f;

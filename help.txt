@@ -3,7 +3,8 @@ DESIGN-IT USER MANUAL
 
 design-it is a fast diagram editor for software architecture: structs,
 classes, interfaces, modules, services, storage, state machines and the
-relationships between them. It is keyboard first (vim style) but
+relationships between them, plus plain drawing (shapes, text, free
+lines, a pen) and ER diagrams with crow's foot ends. It is keyboard first (vim style) but
 everything also works with the mouse. Diagrams are plain text files you
 can keep in git.
 
@@ -37,6 +38,8 @@ CONTENTS
  22. Copy and paste
  23. Sequence diagrams
  24. Mermaid and PlantUML
+ 25. Drawing: shapes, text, lines and the pen
+ 26. ER diagrams (crow's foot)
 
 
 1. GETTING STARTED
@@ -124,7 +127,7 @@ CONTENTS
     drag a tab onto another panel's middle    join that panel's tabs
     drag a tab onto a panel's edge            split the panel
     drag the gap between panels               resize
-    middle click a tab                        close it
+    the x on a tab, or middle click it        close it
     double click the empty tab bar            maximize the window
     drag the empty tab bar                    move the window
 
@@ -144,6 +147,22 @@ CONTENTS
 
   Commands can be shortened to any unique prefix and show completions as
   you type. Section 16 lists all of them.
+
+  The completion list, as you type:
+    Tab                     complete. One match: take it. Several: fill in
+                            as far as they agree, then each Tab fills in the
+                            next one (Shift+Tab the previous). Esc puts back
+                            what you typed, a second Esc closes the bar
+    Up / Down, Ctrl+n / p   move the highlight (Page Up / Down: a page)
+    Right (at the end)      take the grey text after the cursor
+    Enter                   run. A half typed word is finished first (:lay
+                            runs :layout), a command still missing its
+                            argument keeps the bar open and lists them
+    mouse                   the wheel scrolls the list, a click picks
+  The bar opens with the commands you ran lately on top. Arguments
+  complete too: views, settings and their values (:set color scheme=),
+  templates, layouts, align modes, node keys for :connect, help topics,
+  and files and folders for :open, :import, :scan, :e, :save, :export.
 
   Typing in any of them (and in place, in the floating inspector):
     Left / Right            move a character (Ctrl or Alt: a word)
@@ -185,6 +204,13 @@ CONTENTS
   Click the doc / link mark  in a node header: edit its documentation /
                              open its source link (21)
   Right drag node to node    create an edge (of the current edge tool, e)
+  Right click a node         open its source link in your editor (21);
+                             also on outline rows. Right click a line in
+                             the source view: the diagram file at that line
+  Drag a port dot into       a line with a loose end there (a point);
+  empty space                drag the point onto a node later to connect it
+  Drag a selected edge's end
+  into empty space           that end becomes a loose point
   Drag a port dot            create an edge (the dots in the middle of each
                              side show when the mouse is on or next to a
                              node). Only the dot itself starts an edge: a
@@ -219,6 +245,11 @@ CONTENTS
   f                   fit the whole diagram
   Z                   fit the selection
   a                   add a node at the mouse and rename it
+  s                   add a shape at the mouse (the last one used, see 25)
+  t                   add a text label at the mouse
+  w                   line tool on / off: drag to draw lines (25)
+  b                   pen on / off: drag to draw freehand (25)
+  Esc                 back to the select tool
   Enter               step into the floating inspector (below)
   i                   rename the node, or edit the selected edge's label
   I                   floating inspector on / off
@@ -298,7 +329,8 @@ CONTENTS
   Ctrl+w h j k l       same
   Ctrl+w v             split the panel vertically (same view, new tab)
   Ctrl+w s             split horizontally
-  Ctrl+w c             close the focused tab
+  Ctrl+w c             close the focused tab (also :close)
+  :only                close the other tabs of the focused panel
   Ctrl+w =             make all splits equal
   gt / gT              next / previous tab in the panel
   Ctrl+Tab             next tab anywhere (Ctrl+Shift+Tab: previous)
@@ -479,12 +511,24 @@ CONTENTS
   Nodes:   <kind> "<name>" [id=key] [stereo="text"] [tag=name]
            [color=#RRGGBB] [link="path/file.c:42"] [x=N y=N] [w=N h=N]
            [collapsed=1] [pinned=1] [{ body }]
+           kinds: struct class interface enum module system storage
+           state note lifeline actor entity, a shape name (rect rounded
+           ellipse circle diamond hexagon parallelogram cylinder text),
+           point and sketch
+  Style:   [fill=#RRGGBB] [textcolor=#RRGGBB] [font=N] [align=left|
+           center|right] [border=solid|dashed|double] [stroke=N]
+           [radius=N]; a sketch's strokes are points "x,y ..." lines in
+           its body (0..1000 across the box)
   Body:    note "text", doc """ ... """, section "title" { members },
            child nodes
   Edges:   <key> <symbol> <key> [: "label"] [[from -> to]]
            [route=mode] [from=north|south|east|west] [to=...] [tag=x]
            [color=#RRGGBB] [via=x,y;x,y] [y=N] [{ doc """ ... """ }]
-           via= are the bends, y= the height of a sequence message
+           [start=head] [end=head] [line=solid|dashed|dotted] [width=N]
+           via= are the bends, y= the height of a sequence message.
+           heads: none arrow filled triangle diamond odiamond circle dot
+           one only-one zero-one many one-many zero-many
+           er lines read like mermaid: customer ||--o{ order (26)
   Diagram: diagram "title" [routing=mode] [repo="url"] [ref="branch"]
            [root="path"], then an optional doc """ ... """
   Docs:    doc """ on its own line, the text, """ on its own line. The
@@ -555,6 +599,18 @@ CONTENTS
   :zoom <0.6 - 3>                interface size
   :columns                       show hidden table columns again
   :reset                         default panel layout
+  :close / :only                 close the focused tab / the other tabs
+  :shape <name>                  make the selection that shape (or pick
+                                 what s adds); see 25
+  :text [words]                  a text label at the mouse
+  :tool select|line|pen          what a left drag does (also w / b)
+  :ends <start> [end]            edge heads, crow's foot too (26)
+  :line solid|dashed|dotted      line style of the selected edges
+  :width <n>                     line width (or border width of nodes)
+  :fill / :textcolor <#rrggbb>   colors of the selected nodes (default
+                                 resets)
+  :font <n>                      text size of the selected shapes
+  :align text-left|text-center|text-right
 
 
 17. SETTINGS AND COLOR SCHEMES
@@ -705,10 +761,21 @@ CONTENTS
 
     :repo https://cgit.example.org/proj/tree/{path}?h={ref}#n{line}
 
+  Right click the node (on the canvas or in the outline) does the same
+  as gf.
+
   Locally, links start from :root when set (absolute, or relative to the
   diagram file), otherwise from the git checkout around the diagram file.
-  gf opens the file with the system opener, or at the exact line with
-  DESIGN_IT_EDITOR set, for example:
+  gf opens the file at its line in your editor, the first of:
+    - DESIGN_IT_EDITOR (see below)
+    - $VISUAL / $EDITOR; a terminal editor (nvim, vim, helix, nano ...)
+      opens in a terminal: $TERMINAL, else kitty, foot, alacritty,
+      ghostty, wezterm, konsole, gnome-terminal or xterm
+    - the desktop's default app for the file (xdg-mime), at the line
+      when it is VS Code, Codium, Cursor, Zed, Sublime, Kate, gedit,
+      GNOME Text Editor, Geany, JetBrains IDEs or Emacs
+    - the system opener (xdg-open; open on macOS; Windows' default app)
+  Pick one yourself with DESIGN_IT_EDITOR, for example:
 
     export DESIGN_IT_EDITOR="code -g {file}:{line}"
     export DESIGN_IT_EDITOR="zed {file}:{line}"
@@ -772,3 +839,82 @@ CONTENTS
   Styling (colors, classDef, skinparam) is dropped, structure, labels,
   multiplicities and links are kept. Export goes the other way with
   :export name.mmd / name.md / name.puml (13).
+
+
+25. DRAWING: SHAPES, TEXT, LINES AND THE PEN
+--------------------------------------------
+
+  Next to the software boxes you can draw anything:
+
+    s                 a shape at the mouse, then type its text. Which
+                      shape: the last one you used, or pick one with
+                      :shape diamond (or from the palette view)
+    t                 a text label: just text, no border
+    w                 the line tool. Drag anywhere: starting or ending
+                      on a node connects to it, in empty space the end
+                      stays loose (a point). Start on a point to go on
+                      from there. e picks the arrow kind. Esc: done
+    b                 the pen: drag to draw freehand strokes. Each one
+                      becomes a sketch you can move, resize, color and
+                      delete like anything else. Esc: done
+
+  Shapes: rect, rounded, ellipse, circle, diamond, hexagon,
+  parallelogram, cylinder, text. Turn any selected box into one with
+  :shape <name>; the inspector's kind / shape rows (h / l) change it
+  back. The text wraps inside the shape; the "second line" row adds a
+  smaller line under it.
+
+  Style (inspector, or the commands in 16):
+    fill, border color, text color   h / l step a palette, Enter types
+                                     any #rrggbb, "default" resets
+    text size, text align, border, border width, corner radius
+  These work on the regular boxes too (fill, border width, radius).
+
+  Lines: every edge has a start and an end head and a line style that
+  you can set apart from its kind (inspector: start, end, line, width,
+  or :ends arrow dot, :line dotted, :width 2). "default" goes back to
+  what the kind draws.
+
+  Points (loose ends) only show while you work: a dot to grab, never in
+  an export. A point no line uses any more is removed by itself.
+
+
+26. ER DIAGRAMS (CROW'S FOOT)
+-----------------------------
+
+  Entities: :add entity Customer (or the palette), then rows in its
+  "attributes" section: "id : int [PK]", "customer_id : int [FK]". The
+  badge shows on the right.
+
+  Draw a line between two entities (drag a port, right drag, or the
+  line tool w) and it starts as a relationship: one and only one at the
+  start, zero or many at the end. Change the ends to what you need.
+
+  Relationships are plain lines with crow's foot ends:
+
+    one         |    exactly one
+    only-one    ||   one and only one
+    zero-one    o|   zero or one
+    many        <    many
+    one-many    |<   one or many
+    zero-many   o<   zero or many
+
+  Set them in the inspector (start / end, h / l), or select the line
+  and :ends only-one zero-many. :ends also takes 1, 0..1, 1..*, 0..*
+  and the mermaid spellings ||, o|, |{, o{. Dashed lines (:line dashed)
+  are non-identifying relationships.
+
+  In the text format they read like mermaid:
+
+    entity "Customer" id=customer {
+      section "attributes" {
+        id : int [PK]
+        name : string
+      }
+    }
+    entity "Order" id=order
+    customer ||--o{ order : "places"
+    order }|..|| customer : "billed to"      # .. = dashed
+
+  Mermaid erDiagram files open with these ends, and :export x.mmd
+  writes an erDiagram when the diagram has entities (or :export x.mmd er).

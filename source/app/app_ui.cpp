@@ -25,8 +25,9 @@ internal String8 ui_format(Arena *arena, const char *format, ...)
 	int  length = vsnprintf(buffer, sizeof(buffer), format, args);
 	va_end(args);
 	length  = Clamp(length, 0, (int)sizeof(buffer) - 1);
-	u8 *out = PushArray(arena, u8, (u64)Max(length, 1));
+	u8 *out = PushArray(arena, u8, (u64)length + 1);
 	MemCpy(out, buffer, (u64)length);
+	out[length] = 0; // also a c string
 	return ToString8Size(out, (u64)length);
 }
 
@@ -716,6 +717,23 @@ internal b32 view_resolve(const char *name, ViewType *out)
 }
 
 //- docs, links, clipboard and png export, then the canvas renderer
+//- cross view hover: whatever is under the mouse in one view lights up in the others
+
+internal void hover_set(App *app, u32 kind, s32 index, s32 node)
+{
+	app->hover_next = HoverRef{kind, index, node};
+}
+
+internal b32 hover_links_node(App *app, s32 node)
+{
+	return app->hover.kind != HOVER_NONE && app->hover.kind != HOVER_EDGE && app->hover.node == node;
+}
+
+internal b32 hover_links_edge(App *app, s32 edge)
+{
+	return app->hover.kind == HOVER_EDGE && app->hover.index == edge;
+}
+
 #include "app_features.cpp"
 #include "app_canvas.cpp"
 
@@ -729,6 +747,7 @@ typedef enum RowKind {
 	ROW_LAYER,
 	ROW_PALETTE_KIND,
 	ROW_PALETTE_TPL,
+	ROW_PALETTE_SHAPE,
 	ROW_SOURCE_LINE,
 	ROW_HELP_LINE,
 	ROW_INSP_FIELD,
@@ -799,6 +818,18 @@ typedef enum InspField {
 	INSP_REPO,
 	INSP_REF,
 	INSP_ROOT,
+	// drawing style
+	INSP_N_SHAPE,
+	INSP_N_FILL,
+	INSP_N_TEXT_COLOR,
+	INSP_N_FONT,
+	INSP_N_ALIGN,
+	INSP_N_STROKE,
+	INSP_N_RADIUS,
+	INSP_E_SRC_HEAD,
+	INSP_E_DST_HEAD,
+	INSP_E_LINE,
+	INSP_E_WIDTH,
 } InspField;
 
 typedef enum StatusItem {
@@ -934,13 +965,32 @@ internal u32 view_rows(App *app, View *view, Row *out, u32 max)
 		} break;
 
 		case VIEW_INSPECTOR: {
-			if(app->active_node >= 0 && app->active_node < (s32)dia->node_count && dia->nodes[app->active_node].alive) {
+			if(app->active_node >= 0 && app->active_node < (s32)dia->node_count && dia->nodes[app->active_node].alive && node_kind_is_drawing(dia->nodes[app->active_node].kind)) {
+				// NOTE: shapes, points and sketches: only what they draw with
+				DiagramNode *n = &dia->nodes[app->active_node];
+				u32 at = (u32)app->active_node;
+				#define INSP_ROW(field) out[count++] = Row{(field), at, ROW_INSP_FIELD, 0, 0, 0}
+				if(n->kind == NODE_SHAPE) {
+					INSP_ROW(INSP_N_NAME); INSP_ROW(INSP_N_NOTE); INSP_ROW(INSP_N_KIND); INSP_ROW(INSP_N_SHAPE);
+					INSP_ROW(INSP_N_FILL); INSP_ROW(INSP_N_COLOR); INSP_ROW(INSP_N_TEXT_COLOR); INSP_ROW(INSP_N_FONT);
+					INSP_ROW(INSP_N_ALIGN); INSP_ROW(INSP_N_BORDER); INSP_ROW(INSP_N_STROKE); INSP_ROW(INSP_N_RADIUS);
+					INSP_ROW(INSP_N_TAG); INSP_ROW(INSP_N_DOC); INSP_ROW(INSP_N_LINK); INSP_ROW(INSP_N_POS); INSP_ROW(INSP_N_PINNED);
+				} else if(n->kind == NODE_SKETCH) {
+					INSP_ROW(INSP_N_KIND); INSP_ROW(INSP_N_COLOR); INSP_ROW(INSP_N_STROKE); INSP_ROW(INSP_N_TAG); INSP_ROW(INSP_N_POS); INSP_ROW(INSP_N_PINNED);
+				} else {
+					INSP_ROW(INSP_N_KIND); INSP_ROW(INSP_N_POS);
+				}
+				#undef INSP_ROW
+			} else if(app->active_node >= 0 && app->active_node < (s32)dia->node_count && dia->nodes[app->active_node].alive) {
 				DiagramNode *n = &dia->nodes[app->active_node];
 				out[count++] = Row{INSP_N_NAME,      (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_KIND,      (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_STEREO,    (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_BORDER,    (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_COLOR,     (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_N_FILL,      (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_N_STROKE,    (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_N_RADIUS,    (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_TAG,       (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_NOTE,      (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_DOC,       (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
@@ -961,6 +1011,10 @@ internal u32 view_rows(App *app, View *view, Row *out, u32 max)
 				out[count++] = Row{INSP_E_SRC,      (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_E_DST,      (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_E_KIND,     (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_E_SRC_HEAD, (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_E_DST_HEAD, (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_E_LINE,     (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_E_WIDTH,    (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_E_ROUTING,  (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_E_SRC_PORT, (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_E_DST_PORT, (u32)app->active_edge, ROW_INSP_FIELD, 0, 0, 0};
@@ -996,7 +1050,9 @@ internal u32 view_rows(App *app, View *view, Row *out, u32 max)
 
 		case VIEW_PALETTE: {
 			out[count++] = Row{0, 0, ROW_HEADER, 0, 0, 0};
-			for(u32 i = 0; i < NODE_KIND_COUNT && count < max; ++i) out[count++] = Row{i, 0, ROW_PALETTE_KIND, 0, 0, 0};
+			for(u32 i = 0; i < NODE_KIND_COUNT && count < max; ++i) if(!node_kind_is_drawing(i)) out[count++] = Row{i, 0, ROW_PALETTE_KIND, 0, 0, 0};
+			out[count++] = Row{2, 0, ROW_HEADER, 0, 0, 0};
+			for(u32 i = 0; i < SHAPE_COUNT && count < max; ++i) out[count++] = Row{i, 0, ROW_PALETTE_SHAPE, 0, 0, 0};
 			out[count++] = Row{1, 0, ROW_HEADER, 0, 0, 0};
 			for(u32 i = 0; i < diagram_template_count() && count < max; ++i) out[count++] = Row{i, 0, ROW_PALETTE_TPL, 0, 0, 0};
 		} break;
@@ -1092,26 +1148,59 @@ struct Cells {
 	b32     right;
 	b32     has_swatch;
 	u32     swatch;
+	b32     hint; // "key: what" pairs, the status bar draws the keys brighter
 };
 
 internal String8 app_file_label(App *app, Arena *arena);
 
-// NOTE: the status line's idle text: the keys that matter for what is selected right now
+internal View *focused_view(App *app);
+
+// NOTE: the status line's idle text: the keys that matter right now, for the focused view and what
+// is selected. "key: what" pairs two spaces apart, the bar draws the keys brighter
 internal const char *status_hint(App *app)
 {
 	Diagram *dia = app->diagram;
-	if(app->overlay == UI_OVERLAY_EDIT)    return "enter: accept  esc: cancel  arrows / home / end: move  ctrl+w: delete word  ctrl+u: clear";
-	if(app->overlay == UI_OVERLAY_COMMAND) return "tab: complete  up / down: pick  enter: run  esc: cancel";
+	if(app->overlay == UI_OVERLAY_EDIT)    return "enter: accept  esc: cancel  ctrl+w: delete word  ctrl+u: clear";
+	if(app->overlay == UI_OVERLAY_COMMAND) return "tab: complete  up / down: pick  right: take the grey text  enter: run  esc: cancel";
 	if(app->overlay == UI_OVERLAY_SEARCH)  return "up / down: pick  enter: jump  esc: cancel";
 	if(app->overlay == UI_OVERLAY_DOC)     return "esc: save and close";
+	if(app->card_focused)                  return "j / k: move  enter: edit  h / l: change  a: add member  dd: delete  esc / tab: back to the canvas";
+
+	if(app->canvas_tool == TOOL_LINE) return "drag: draw a line  onto a node: connects  elsewhere: a loose end  e: arrow kind  esc: back to select";
+	if(app->canvas_tool == TOOL_PEN)  return "drag: draw  ctrl+z: undo a stroke  esc: back to select";
+
+	View *view = focused_view(app);
+	u32   kind = view ? view->kind : VIEW_CANVAS;
+	switch(kind) {
+		case VIEW_OUTLINE:   return "j / k: move  l / h: expand / collapse  enter: select and show  dd: delete  /: search  :close: close tab";
+		case VIEW_INSPECTOR: return "j / k: move  enter: edit  h / l: change a choice  a: add member  A: add section  dd: delete";
+		case VIEW_EDGES:     return "j / k: move  enter: select  h / l: relationship  dd: delete  :columns: show hidden columns";
+		case VIEW_LAYERS:    return "j / k: move  enter: hide / show the tag  F: focus mode  :close: close tab";
+		case VIEW_PALETTE:   return "j / k: move  enter: add this kind / load this template  :tpl <name>";
+		case VIEW_SOURCE:    return "j / k: scroll  hover a line: finds it in the other views  :save x.dit.txt  :export x.svg";
+		case VIEW_DOCS:      return "enter: edit  gx: open online  gf: open the file  :link <path:line>";
+		case VIEW_HELP:      return "j / k: scroll  :help <topic>: jump  :close: close tab";
+		case VIEW_VIEWS:     return "j / k: move  enter: open  :vs / :sp <view>: open in a split";
+		case VIEW_SETTINGS:  return "j / k: move  h / l: change  enter: edit  :set <name>=<value>";
+		case VIEW_PROFILER:  return "j / k: move  :close: close tab";
+	}
+
 	u32 selected = diagram_selected_node_count(dia);
-	if(selected > 1)  return "drag / arrows: move  ctrl+d: duplicate  del: delete  :align left|cx|top|dh ...  yy: copy";
+	if(selected > 1)  return "drag / arrows: move  ctrl+d: duplicate  del: delete  yy: copy  :align left|cx|top|dh";
 	if(app->active_node >= 0 && app->active_node < (s32)dia->node_count && dia->nodes[app->active_node].alive)
-		return "i: rename  enter: inspector  arrows: move  right drag / ports: connect  ctrl+d: duplicate  del: delete  :doc";
+		return "i: rename  enter: inspector  arrows: move  drag a port: connect  right click: open source  ctrl+d: duplicate  del: delete";
 	if(app->active_edge >= 0 && app->active_edge < (s32)dia->edge_count && dia->edges[app->active_edge].alive)
-		return "i: label  drag an end: reconnect  drag a dot: bend  e: edge kind  :straighten  del: delete";
-	if(dia->live_nodes == 0) return "double click / a: add node  :open file  :tpl uml  F1: manual";
-	return "double click / a: add node  right drag: connect  /: search  ctrl+a: select all  :cmd  F1: manual";
+		return "i: label  e: edge kind  :ends <start> <end>  :line dashed  drag an end: reconnect  drag a dot: bend  del: delete";
+	if(dia->live_nodes == 0) return "a: add node  s: shape  t: text  w: line  b: pen  :open: a file  :tpl: a template  F1: manual";
+	return "a: node  s: shape  t: text  w: line  b: pen  right drag: connect  right click: open source  /: search  :: commands";
+}
+
+// NOTE: a node's name, or what it is when it has none (points, sketches)
+internal String8 node_label(Diagram *dia, s32 node, Arena *arena)
+{
+	if(node < 0 || node >= (s32)dia->node_count) return str8_zero();
+	DiagramNode *n = &dia->nodes[node];
+	return n->name[0] ? str8(n->name) : ui_format(arena, "(%s)", node_kind_name(n->kind));
 }
 
 internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *arena, String8 *dsl_cache = NULL)
@@ -1121,13 +1210,13 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 
 	switch(row->kind) {
 		case ROW_HEADER: {
-			out->text[0] = str8(row->a == 0 ? "NODE ARCHETYPES" : "TEMPLATES");
+			out->text[0] = str8(row->a == 0 ? "NODE ARCHETYPES" : (row->a == 2 ? "SHAPES  (s adds the last one, t a text, w lines, b pen)" : "TEMPLATES"));
 			out->dim     = true;
 		} break;
 
 		case ROW_NODE: {
 			DiagramNode *n = &dia->nodes[row->a];
-			out->text[0] = str8(n->name);
+			out->text[0] = n->name[0] ? str8(n->name) : ui_format(arena, "(%s)", node_kind_name(n->kind));
 			out->text[1] = str8((char *)node_kind_name(n->kind));
 			out->text[2] = str8(n->tag);
 			out->bright  = ((s32)row->a == app->active_node || n->selected);
@@ -1151,9 +1240,9 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 
 		case ROW_EDGE: {
 			DiagramEdge *e = &dia->edges[row->a];
-			out->text[0] = str8(dia->nodes[e->src].name);
+			out->text[0] = node_label(dia, e->src, arena);
 			out->text[1] = str8((char *)edge_kind_symbol(e->kind));
-			out->text[2] = str8(dia->nodes[e->dst].name);
+			out->text[2] = node_label(dia, e->dst, arena);
 			out->text[3] = str8(e->label);
 			out->text[4] = str8((char *)edge_routing_name(e->routing == ROUTE_AUTO ? dia->default_routing : e->routing));
 			out->bright  = ((s32)row->a == app->active_edge || e->selected);
@@ -1172,6 +1261,11 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 		case ROW_PALETTE_KIND: {
 			out->text[0] = str8((char *)node_kind_name(row->a));
 			out->text[1] = ui_format(arena, "enter: insert [%s]", node_kind_badge(row->a));
+		} break;
+
+		case ROW_PALETTE_SHAPE: {
+			out->text[0] = str8((char *)node_shape_name(row->a));
+			out->text[1] = str8(row->a == app->shape_tool ? "enter: insert  (s adds this one)" : "enter: insert");
 		} break;
 
 		case ROW_PALETTE_TPL: {
@@ -1240,19 +1334,66 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 				case INSP_ROUTING: out->text[0] = str8("default routing"); out->text[1] = str8((char *)edge_routing_name(dia->default_routing)); out->text[2] = str8("h/l"); break;
 				case INSP_FOCUS:   out->text[0] = str8("focus mode"); out->text[1] = str8(dia->focus_mode ? "on" : "off"); out->text[2] = str8("F toggles"); break;
 
-				case INSP_N_NAME:      out->text[0] = str8("name");       out->text[1] = str8(dia->nodes[row->b].name); out->text[2] = str8("enter"); break;
+				case INSP_N_NAME:      out->text[0] = str8(dia->nodes[row->b].kind == NODE_SHAPE ? "text" : "name"); out->text[1] = str8(dia->nodes[row->b].name); out->text[2] = str8("enter"); break;
+				case INSP_N_SHAPE:     out->text[0] = str8("shape");      out->text[1] = str8((char *)node_shape_name(dia->nodes[row->b].shape)); out->text[2] = str8("h/l"); break;
+				case INSP_N_ALIGN:     out->text[0] = str8("text align"); out->text[1] = str8((char *)text_align_name(dia->nodes[row->b].text_align)); out->text[2] = str8("h/l"); break;
+				case INSP_N_FONT: {
+					f32 v = dia->nodes[row->b].font_size;
+					out->text[0] = str8("text size");
+					out->text[1] = v > 0.0f ? ui_format(arena, "%g", v) : str8("default");
+					out->text[2] = str8("enter / h l");
+				} break;
+				case INSP_N_STROKE: {
+					f32 v = dia->nodes[row->b].border_width;
+					out->text[0] = str8(dia->nodes[row->b].kind == NODE_SKETCH ? "line width" : "border width");
+					out->text[1] = v > 0.0f ? ui_format(arena, "%g", v) : str8("default");
+					out->text[2] = str8("enter / h l");
+				} break;
+				case INSP_N_RADIUS: {
+					f32 v = dia->nodes[row->b].radius;
+					out->text[0] = str8("corner radius");
+					out->text[1] = v > 0.0f ? ui_format(arena, "%g", v) : str8("default");
+					out->text[2] = str8("enter / h l");
+				} break;
+				case INSP_N_FILL: case INSP_N_TEXT_COLOR: {
+					u32 c = row->a == INSP_N_FILL ? dia->nodes[row->b].fill : dia->nodes[row->b].text_color;
+					out->text[0] = str8(row->a == INSP_N_FILL ? "fill" : "text color");
+					out->text[1] = c ? ui_format(arena, "#%08X", c) : str8("theme default");
+					out->text[2] = str8("enter / h l");
+					if(c) { out->has_swatch = true; out->swatch = c; }
+				} break;
+				case INSP_E_SRC_HEAD: case INSP_E_DST_HEAD: {
+					DiagramEdge *e = &dia->edges[row->b];
+					u32 h = row->a == INSP_E_SRC_HEAD ? e->src_head : e->dst_head;
+					EdgeStyle es = edge_style(e);
+					out->text[0] = str8(row->a == INSP_E_SRC_HEAD ? "start" : "end");
+					out->text[1] = h ? str8((char *)edge_head_name(h)) : ui_format(arena, "%s (kind)", edge_head_name(row->a == INSP_E_SRC_HEAD ? es.src_head : es.dst_head));
+					out->text[2] = str8("h/l");
+				} break;
+				case INSP_E_LINE: {
+					DiagramEdge *e = &dia->edges[row->b];
+					out->text[0] = str8("line");
+					out->text[1] = e->line_style ? str8((char *)line_style_name(e->line_style)) : ui_format(arena, "%s (kind)", line_style_name(edge_style(e).line));
+					out->text[2] = str8("h/l");
+				} break;
+				case INSP_E_WIDTH: {
+					f32 v = dia->edges[row->b].width;
+					out->text[0] = str8("width");
+					out->text[1] = v > 0.0f ? ui_format(arena, "%g", v) : str8("default");
+					out->text[2] = str8("enter / h l");
+				} break;
 				case INSP_N_KIND:      out->text[0] = str8("kind");       out->text[1] = str8((char *)node_kind_name(dia->nodes[row->b].kind)); out->text[2] = str8("h/l"); break;
 				case INSP_N_STEREO:    out->text[0] = str8("stereotype"); out->text[1] = str8(dia->nodes[row->b].stereotype[0] ? dia->nodes[row->b].stereotype : "-"); out->text[2] = str8("enter"); break;
 				case INSP_N_BORDER:    out->text[0] = str8("border");     out->text[1] = str8((char *)border_style_name(dia->nodes[row->b].border_style)); out->text[2] = str8("h/l"); break;
 				case INSP_N_COLOR: {
 					u32 c = dia->nodes[row->b].color;
-					out->text[0] = str8("accent color");
+					out->text[0] = str8(dia->nodes[row->b].kind == NODE_SHAPE ? "border color" : (dia->nodes[row->b].kind == NODE_SKETCH ? "line color" : "accent color"));
 					out->text[1] = c ? ui_format(arena, "#%08X", c) : str8("theme default");
 					out->text[2] = str8("enter / h l");
 					if(c) { out->has_swatch = true; out->swatch = c; }
 				} break;
 				case INSP_N_TAG:       out->text[0] = str8("tag / layer"); out->text[1] = str8(dia->nodes[row->b].tag[0] ? dia->nodes[row->b].tag : "-"); out->text[2] = str8("enter"); break;
-				case INSP_N_NOTE:      out->text[0] = str8("note");        out->text[1] = str8(dia->nodes[row->b].note[0] ? dia->nodes[row->b].note : "-"); out->text[2] = str8("enter"); break;
+				case INSP_N_NOTE:      out->text[0] = str8(dia->nodes[row->b].kind == NODE_SHAPE ? "second line" : "note");        out->text[1] = str8(dia->nodes[row->b].note[0] ? dia->nodes[row->b].note : "-"); out->text[2] = str8("enter"); break;
 				case INSP_N_POS:       out->text[0] = str8("geometry");    out->text[1] = ui_format(arena, "%.0f, %.0f  (%.0fx%.0f)", dia->nodes[row->b].x, dia->nodes[row->b].y, dia->nodes[row->b].w, dia->nodes[row->b].h); break;
 				case INSP_N_COLLAPSED: out->text[0] = str8("collapsed");   out->text[1] = str8(dia->nodes[row->b].collapsed ? "yes" : "no"); out->text[2] = str8("h/l"); break;
 				case INSP_N_PINNED:    out->text[0] = str8("pinned");      out->text[1] = str8(dia->nodes[row->b].pinned ? "yes" : "no"); out->text[2] = str8("h/l"); break;
@@ -1272,8 +1413,8 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 				} break;
 				case INSP_N_ADD_SECTION: out->text[0] = str8("+ add section"); out->text[1] = str8(""); out->text[2] = str8("enter / A"); out->bright = true; break;
 
-				case INSP_E_SRC:      out->text[0] = str8("source");        out->text[1] = str8(dia->nodes[dia->edges[row->b].src].name); break;
-				case INSP_E_DST:      out->text[0] = str8("target");        out->text[1] = str8(dia->nodes[dia->edges[row->b].dst].name); break;
+				case INSP_E_SRC:      out->text[0] = str8("source");        out->text[1] = node_label(dia, dia->edges[row->b].src, arena); break;
+				case INSP_E_DST:      out->text[0] = str8("target");        out->text[1] = node_label(dia, dia->edges[row->b].dst, arena); break;
 				case INSP_E_KIND:     out->text[0] = str8("relationship");  out->text[1] = ui_format(arena, "%s  (%s)", edge_kind_name(dia->edges[row->b].kind), edge_kind_symbol(dia->edges[row->b].kind)); out->text[2] = str8("h/l"); break;
 				case INSP_E_ROUTING:  out->text[0] = str8("routing");       out->text[1] = str8((char *)edge_routing_name(dia->edges[row->b].routing)); out->text[2] = str8("h/l"); break;
 				case INSP_E_SRC_PORT: out->text[0] = str8("source port");   out->text[1] = str8((char *)port_side_name(dia->edges[row->b].src_port)); out->text[2] = str8("h/l"); break;
@@ -1407,6 +1548,8 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 			else if(app->overlay == UI_OVERLAY_EDIT) mode = "EDIT";
 			else if(app->overlay == UI_OVERLAY_DOC) mode = "DOC";
 			else if(app->png.state != PNG_IDLE) mode = "EXPORT";
+			else if(app->canvas_tool == TOOL_LINE) mode = "LINE";
+			else if(app->canvas_tool == TOOL_PEN) mode = "PEN";
 			else if(app->canvas_drag == CANVAS_DRAG_CONNECT) mode = "CONNECT";
 			else if(dia->focus_mode) mode = "FOCUS";
 
@@ -1425,6 +1568,7 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 					out->text[0] = str8("message");
 					out->text[1] = show_msg ? str8(app->message) : str8((char *)status_hint(app));
 					out->dim     = !show_msg;
+					out->hint    = !show_msg;
 					break;
 				case STATUS_SELECTION:
 					out->text[0] = str8("selection");
@@ -1560,6 +1704,42 @@ internal void edit_accept(App *app)
 			if(app->edit_kind == EDIT_EDGE_COLOR && app->edit_index >= 0) dia->edges[app->edit_index].color = val;
 			++dia->version;
 		} break;
+		case EDIT_NODE_FILL:
+		case EDIT_NODE_TEXT_COLOR: {
+			u32 val = 0;
+			if(text[0] && strcmp(text, "default") != 0 && strcmp(text, "0") != 0) {
+				const char *at = (text[0] == '#') ? text + 1 : text;
+				val = (u32)strtoul(at, NULL, 16);
+				if(strlen(at) == 6) val = (val << 8) | 0xFF;
+			}
+			if(app->edit_index >= 0 && dia->nodes[app->edit_index].alive) {
+				diagram_push_undo(dia);
+				if(app->edit_kind == EDIT_NODE_FILL) dia->nodes[app->edit_index].fill = val;
+				else dia->nodes[app->edit_index].text_color = val;
+				++dia->version;
+			}
+		} break;
+		case EDIT_NODE_FONT:
+		case EDIT_NODE_STROKE:
+		case EDIT_NODE_RADIUS:
+			if(app->edit_index >= 0 && dia->nodes[app->edit_index].alive) {
+				diagram_push_undo(dia);
+				DiagramNode *n = &dia->nodes[app->edit_index];
+				f32 v = (f32)atof(text); // empty / 0 = back to the default
+				if(app->edit_kind == EDIT_NODE_FONT)   n->font_size    = Clamp(v, 0.0f, 120.0f);
+				if(app->edit_kind == EDIT_NODE_STROKE) n->border_width = Clamp(v, 0.0f, 24.0f);
+				if(app->edit_kind == EDIT_NODE_RADIUS) n->radius       = Clamp(v, 0.0f, 200.0f);
+				diagram_measure_node(dia, app->edit_index);
+				++dia->version;
+			}
+			break;
+		case EDIT_EDGE_WIDTH:
+			if(app->edit_index >= 0 && dia->edges[app->edit_index].alive) {
+				diagram_push_undo(dia);
+				dia->edges[app->edit_index].width = Clamp((f32)atof(text), 0.0f, 24.0f);
+				++dia->version;
+			}
+			break;
 		case EDIT_EDGE_LABEL:
 			if(app->edit_index >= 0 && dia->edges[app->edit_index].alive) {
 				diagram_push_undo(dia);
@@ -1649,7 +1829,9 @@ internal void view_adjust(App *app, View *view, Row *row, s32 dir)
 			case INSP_N_KIND: {
 				diagram_push_undo(dia);
 				DiagramNode *n = &dia->nodes[row->b];
-				n->kind = (n->kind + NODE_KIND_COUNT + (u32)dir) % NODE_KIND_COUNT;
+				// NOTE: points and sketches come from drawing them, never from cycling the kind
+				do n->kind = (n->kind + NODE_KIND_COUNT + (u32)dir) % NODE_KIND_COUNT;
+				while(n->kind == NODE_POINT || n->kind == NODE_SKETCH);
 				diagram_measure_node(dia, (s32)row->b);
 			} break;
 			case INSP_N_BORDER: {
@@ -1659,6 +1841,38 @@ internal void view_adjust(App *app, View *view, Row *row, s32 dir)
 			} break;
 			case INSP_N_COLLAPSED: diagram_push_undo(dia); dia->nodes[row->b].collapsed = !dia->nodes[row->b].collapsed; diagram_measure_node(dia, (s32)row->b); break;
 			case INSP_N_PINNED:    dia->nodes[row->b].pinned = !dia->nodes[row->b].pinned; break;
+			case INSP_N_SHAPE:     diagram_push_undo(dia); dia->nodes[row->b].shape = (dia->nodes[row->b].shape + SHAPE_COUNT + (u32)dir) % SHAPE_COUNT; diagram_measure_node(dia, (s32)row->b); break;
+			case INSP_N_ALIGN:     diagram_push_undo(dia); dia->nodes[row->b].text_align = (dia->nodes[row->b].text_align + TEXT_ALIGN_COUNT + (u32)dir) % TEXT_ALIGN_COUNT; break;
+			case INSP_N_FONT: {
+				diagram_push_undo(dia);
+				DiagramNode *n = &dia->nodes[row->b];
+				n->font_size = Clamp((n->font_size > 0.0f ? n->font_size : 13.0f) + (f32)dir, 6.0f, 120.0f);
+				diagram_measure_node(dia, (s32)row->b);
+			} break;
+			case INSP_N_STROKE: {
+				diagram_push_undo(dia);
+				DiagramNode *n = &dia->nodes[row->b];
+				n->border_width = Clamp((n->border_width > 0.0f ? n->border_width : (n->kind == NODE_SKETCH ? 2.0f : 1.4f)) + 0.5f * (f32)dir, 0.5f, 24.0f);
+			} break;
+			case INSP_N_RADIUS:   diagram_push_undo(dia); dia->nodes[row->b].radius = Clamp(dia->nodes[row->b].radius + 2.0f * (f32)dir, 0.0f, 200.0f); break;
+			case INSP_N_FILL: case INSP_N_TEXT_COLOR: case INSP_N_COLOR: {
+				// NOTE: h / l step through a small palette, enter types any #rrggbb
+				local_persist const u32 palette[] = {0, 0x2A4D6EFF, 0x2E5E3EFF, 0x6B4A1EFF, 0x6E2A3AFF, 0x4B3A6EFF, 0x3A3A3AFF, 0xE8E8E8FF, 0xF2C14EFF, 0x4EA8F2FF, 0xE06C75FF, 0x98C379FF};
+				DiagramNode *n = &dia->nodes[row->b];
+				u32 *v = row->a == INSP_N_FILL ? &n->fill : (row->a == INSP_N_TEXT_COLOR ? &n->text_color : &n->color);
+				s32 at = 0;
+				for(u32 i = 0; i < ArrayCount(palette); ++i) if(palette[i] == *v) at = (s32)i;
+				diagram_push_undo(dia);
+				*v = palette[(at + dir + (s32)ArrayCount(palette)) % (s32)ArrayCount(palette)];
+			} break;
+			case INSP_E_SRC_HEAD:  diagram_push_undo(dia); dia->edges[row->b].src_head = (dia->edges[row->b].src_head + EDGE_HEAD_COUNT + (u32)dir) % EDGE_HEAD_COUNT; break;
+			case INSP_E_DST_HEAD:  diagram_push_undo(dia); dia->edges[row->b].dst_head = (dia->edges[row->b].dst_head + EDGE_HEAD_COUNT + (u32)dir) % EDGE_HEAD_COUNT; break;
+			case INSP_E_LINE:      diagram_push_undo(dia); dia->edges[row->b].line_style = (dia->edges[row->b].line_style + LINE_STYLE_COUNT + (u32)dir) % LINE_STYLE_COUNT; break;
+			case INSP_E_WIDTH: {
+				diagram_push_undo(dia);
+				DiagramEdge *e = &dia->edges[row->b];
+				e->width = Clamp((e->width > 0.0f ? e->width : edge_style(e).width) + 0.5f * (f32)dir, 0.5f, 24.0f);
+			} break;
 			case INSP_E_KIND:      diagram_push_undo(dia); dia->edges[row->b].kind = (dia->edges[row->b].kind + EDGE_KIND_COUNT + (u32)dir) % EDGE_KIND_COUNT; break;
 			case INSP_E_ROUTING:   diagram_push_undo(dia); dia->edges[row->b].routing = (dia->edges[row->b].routing + ROUTE_COUNT + (u32)dir) % ROUTE_COUNT; break;
 			case INSP_E_SRC_PORT:  diagram_push_undo(dia); dia->edges[row->b].src_port = (dia->edges[row->b].src_port + PORT_COUNT + (u32)dir) % PORT_COUNT; break;
@@ -1694,6 +1908,10 @@ internal void view_activate(App *app, View *view, Row *row)
 		case ROW_LAYER: {
 			dia->tags[row->a].hidden = !dia->tags[row->a].hidden;
 		} break;
+		case ROW_PALETTE_SHAPE: {
+			View *cv = find_canvas_view(app);
+			canvas_add_shape_at(app, cv ? cv->cam_x : 200.0f, cv ? cv->cam_y : 200.0f, row->a, "");
+		} break;
 		case ROW_PALETTE_KIND: {
 			View *cv = find_canvas_view(app);
 			f32 wx = cv ? cv->cam_x : 200.0f;
@@ -1701,7 +1919,10 @@ internal void view_activate(App *app, View *view, Row *row)
 			diagram_push_undo(dia);
 			s32 idx = diagram_add_node(dia, (NodeKind)row->a, node_kind_name(row->a), wx - 110.0f, wy - 40.0f);
 			if(idx >= 0) {
-				if(row->a == NODE_STRUCT || row->a == NODE_CLASS) {
+				if(row->a == NODE_ENTITY) {
+					s32 s = diagram_add_section(dia, idx, "attributes");
+					diagram_add_member(dia, s, 0, "id", "int", "PK");
+				} else if(row->a == NODE_STRUCT || row->a == NODE_CLASS) {
 					s32 s = diagram_add_section(dia, idx, "fields");
 					diagram_add_member(dia, s, '+', "id", "u64", "");
 				} else if(row->a == NODE_INTERFACE) {
@@ -1772,6 +1993,24 @@ internal void view_activate(App *app, View *view, Row *row)
 					if(s >= 0) start_edit(app, EDIT_SECTION_TITLE, s, "fields");
 				} break;
 				case INSP_E_LABEL:     start_edit(app, EDIT_EDGE_LABEL, (s32)row->b, dia->edges[row->b].label); break;
+				case INSP_N_FILL: case INSP_N_TEXT_COLOR: {
+					u32  c = row->a == INSP_N_FILL ? dia->nodes[row->b].fill : dia->nodes[row->b].text_color;
+					char hex[16] = {};
+					if(c) snprintf(hex, sizeof(hex), "#%08X", c);
+					start_edit(app, row->a == INSP_N_FILL ? EDIT_NODE_FILL : EDIT_NODE_TEXT_COLOR, (s32)row->b, hex);
+				} break;
+				case INSP_N_FONT: case INSP_N_STROKE: case INSP_N_RADIUS: {
+					DiagramNode *n = &dia->nodes[row->b];
+					f32  v = row->a == INSP_N_FONT ? n->font_size : (row->a == INSP_N_STROKE ? n->border_width : n->radius);
+					char num[32] = {};
+					if(v > 0.0f) snprintf(num, sizeof(num), "%g", v);
+					start_edit(app, row->a == INSP_N_FONT ? EDIT_NODE_FONT : (row->a == INSP_N_STROKE ? EDIT_NODE_STROKE : EDIT_NODE_RADIUS), (s32)row->b, num);
+				} break;
+				case INSP_E_WIDTH: {
+					char num[32] = {};
+					if(dia->edges[row->b].width > 0.0f) snprintf(num, sizeof(num), "%g", dia->edges[row->b].width);
+					start_edit(app, EDIT_EDGE_WIDTH, (s32)row->b, num);
+				} break;
 				case INSP_N_LINK:      start_edit(app, EDIT_NODE_LINK, (s32)row->b, dia->nodes[row->b].link); break;
 				case INSP_N_DOC:       doc_edit_open(app, DOC_TARGET_NODE, (s32)row->b); break;
 				case INSP_E_DOC:       doc_edit_open(app, DOC_TARGET_EDGE, (s32)row->b); break;
@@ -1836,6 +2075,7 @@ internal b32 card_keeps_field(u32 field)
 	switch(field) {
 		case INSP_N_BORDER: case INSP_N_POS: case INSP_N_COLLAPSED: case INSP_N_PINNED:
 		case INSP_E_SRC: case INSP_E_DST: case INSP_E_SRC_PORT: case INSP_E_DST_PORT:
+		case INSP_N_TEXT_COLOR: case INSP_N_ALIGN: case INSP_N_STROKE: case INSP_N_RADIUS: case INSP_E_WIDTH:
 			return false;
 	}
 	return true;
@@ -1843,7 +2083,8 @@ internal b32 card_keeps_field(u32 field)
 
 internal b32 card_field_is_choice(u32 field)
 {
-	return field == INSP_N_KIND || field == INSP_E_KIND || field == INSP_E_ROUTING;
+	return field == INSP_N_KIND || field == INSP_E_KIND || field == INSP_E_ROUTING || field == INSP_N_SHAPE ||
+	       field == INSP_N_ALIGN || field == INSP_E_SRC_HEAD || field == INSP_E_DST_HEAD || field == INSP_E_LINE;
 }
 
 internal u32 card_rows(App *app, Row *out, u32 max)
@@ -1883,6 +2124,8 @@ internal b32 card_row_is_edit(App *app, Row *row)
 		case EDIT_EDGE_DST_MULT: field = INSP_E_DST_MULT; break;
 		case EDIT_EDGE_TAG:      field = INSP_E_TAG;      break;
 		case EDIT_EDGE_COLOR:    field = INSP_E_COLOR;    break;
+		case EDIT_NODE_FILL:     field = INSP_N_FILL;     break;
+		case EDIT_NODE_FONT:     field = INSP_N_FONT;     break;
 		default: return false;
 	}
 	return row->kind == ROW_INSP_FIELD && row->a == field && (s32)row->b == index;
@@ -1976,6 +2219,9 @@ internal void card_draw_input(App *app, Rect field)
 	draw_clip_pop(d);
 	app->edit_drawn = true;
 }
+
+internal HoverRef row_hover_ref(App *app, Row *row, DslMarks *marks, u64 *line_start);
+internal b32      hover_links_row(App *app, Row *row, HoverRef r, b32 whole);
 
 internal void card_draw(App *app, PlatformInput *input, s32 panel, Rect canvas, b32 owns_mouse)
 {
@@ -2078,8 +2324,12 @@ internal void card_draw(App *app, PlatformInput *input, s32 panel, Rect canvas, 
 		s32  dir  = 0;   // choice fields: which arrow the mouse is on
 
 		view_cells(app, cv, row, &cells, scratch.arena);
-		if(sel)      draw_rect(d, r, COLOR_SELECTED, 0);
-		else if(hov) draw_rect(d, r, COLOR_HOVER, 0);
+		HoverRef ref    = row_hover_ref(app, row, NULL, NULL);
+		b32      linked = hover_links_row(app, row, ref, false);
+		if(hov && ref.kind != HOVER_NONE) hover_set(app, ref.kind, ref.index, ref.node);
+		if(sel)                draw_rect(d, r, COLOR_SELECTED, 0);
+		else if(hov || linked) draw_rect(d, r, COLOR_HOVER, 0);
+		if(linked) draw_rect(d, Rect{r.x0, r.y0, r.x0 + 2.0f, r.y1}, COLOR_ACCENT, 0);
 
 		switch(row->kind) {
 			case ROW_INSP_FIELD: {
@@ -2268,6 +2518,64 @@ internal void table_columns_compute(View *view, Column *columns, u32 total, Rect
 	}
 }
 
+// NOTE: what a table row stands for. source lines look their owner up in the dsl's marks
+internal HoverRef row_hover_ref(App *app, Row *row, DslMarks *marks, u64 *line_start)
+{
+	Diagram *dia = app->diagram;
+	HoverRef r   = {HOVER_NONE, -1, -1};
+	switch(row->kind) {
+		case ROW_NODE: r = HoverRef{HOVER_NODE, (s32)row->a, (s32)row->a}; break;
+		case ROW_EDGE: r = HoverRef{HOVER_EDGE, (s32)row->a, -1}; break;
+		case ROW_SECTION:
+			if(row->a < dia->section_count) r = HoverRef{HOVER_SECTION, (s32)row->a, dia->sections[row->a].node};
+			break;
+		case ROW_MEMBER:
+			if(row->a < dia->member_count) {
+				s32 s = dia->members[row->a].section;
+				r = HoverRef{HOVER_MEMBER, (s32)row->a, (s >= 0 && s < (s32)dia->section_count) ? dia->sections[s].node : -1};
+			}
+			break;
+		case ROW_SOURCE_LINE: {
+			if(!marks || !line_start) break;
+			DslMark m = dsl_mark_at(marks, line_start[row->a]);
+			switch(m.kind) {
+				case DSL_OWNER_NODE:    r = HoverRef{HOVER_NODE,    m.index, m.node}; break;
+				case DSL_OWNER_SECTION: r = HoverRef{HOVER_SECTION, m.index, m.node}; break;
+				case DSL_OWNER_MEMBER:  r = HoverRef{HOVER_MEMBER,  m.index, m.node}; break;
+				case DSL_OWNER_EDGE:    r = HoverRef{HOVER_EDGE,    m.index, -1};     break;
+			}
+		} break;
+	}
+	return r;
+}
+
+// NOTE: does this row show what is hovered somewhere. whole: the row is part of a block (source
+// lines), so a hovered node lights its whole block and a section its members. a folded row stands
+// in for the hidden rows under it
+internal b32 hover_links_row(App *app, Row *row, HoverRef r, b32 whole)
+{
+	HoverRef h   = app->hover;
+	Diagram *dia = app->diagram;
+	if(h.kind == HOVER_NONE || r.kind == HOVER_NONE) return false;
+	if(h.kind == HOVER_EDGE) return r.kind == HOVER_EDGE && r.index == h.index;
+	if(r.kind == HOVER_EDGE) return false;
+	if(r.kind == h.kind && r.index == h.index) return true;
+	b32 folded = row->expandable && !row->expanded;
+	if(r.kind == HOVER_NODE) return r.index == h.node && folded;
+	if(r.kind == HOVER_SECTION && h.kind == HOVER_MEMBER) {
+		b32 inside = h.index >= 0 && h.index < (s32)dia->member_count && dia->members[h.index].section == r.index;
+		return inside && (folded || (r.index < (s32)dia->section_count && dia->sections[r.index].collapsed));
+	}
+	if(!whole) return false;
+	if(h.kind == HOVER_NODE) return r.node == h.index;
+	if(h.kind == HOVER_SECTION && r.kind == HOVER_MEMBER) {
+		return r.index < (s32)dia->member_count && dia->members[r.index].section == h.index;
+	}
+	return false;
+}
+
+internal void app_absolute_path(const char *in, char *out, u64 cap);
+
 internal void draw_table(App *app, PlatformInput *input, s32 panel, View *view, Rect rect, b32 focused)
 {
 	DrawList    *d       = &app->draw;
@@ -2341,8 +2649,17 @@ internal void draw_table(App *app, PlatformInput *input, s32 panel, View *view, 
 	u32 last  = Min(count, first + view->visible_rows + 2);
 	view->first_visible = first;
 
-	String8 dsl_cache = {};
-	if(view->kind == VIEW_SOURCE) dsl_cache = diagram_to_dsl(scratch.arena, app->diagram);
+	String8  dsl_cache  = {};
+	DslMarks marks      = {};
+	u64     *line_start = NULL;
+	if(view->kind == VIEW_SOURCE) {
+		dsl_cache  = diagram_to_dsl_marked(scratch.arena, app->diagram, &marks);
+		line_start = PushArray(scratch.arena, u64, count + 1);
+		u32 l = 0;
+		line_start[l++] = 0;
+		for(u64 i = 0; i < dsl_cache.size && l < count + 1; ++i) if(dsl_cache.data[i] == '\n') line_start[l++] = i + 1;
+		for(; l < count + 1; ++l) line_start[l] = dsl_cache.size;
+	}
 
 	draw_clip_push(d, body);
 	Cells cells;
@@ -2355,9 +2672,14 @@ internal void draw_table(App *app, PlatformInput *input, s32 panel, View *view, 
 
 		view_cells(app, view, row, &cells, scratch.arena, &dsl_cache);
 
+		HoverRef ref    = row_hover_ref(app, row, &marks, line_start);
+		b32      linked = hover_links_row(app, row, ref, view->kind == VIEW_SOURCE);
+		if(hov && ref.kind != HOVER_NONE) hover_set(app, ref.kind, ref.index, ref.node);
+
 		if(sel) draw_rect(d, r, focused ? COLOR_SELECTED : color_alpha(COLOR_SELECTED, 0.55f), 0);
-		else if(hov) draw_rect(d, r, COLOR_HOVER, 0);
+		else if(hov || linked) draw_rect(d, r, COLOR_HOVER, 0);
 		else if(ui_theme.zebra && (index & 1)) draw_rect(d, r, COLOR_ZEBRA, 0);
+		if(linked) draw_rect(d, Rect{r.x0, r.y0, r.x0 + 2.0f, r.y1}, COLOR_ACCENT, 0);
 
 		u32 color = cells.bright ? COLOR_ACCENT : (cells.dim ? COLOR_TEXT_FAINT : COLOR_TEXT);
 		for(u32 pos = 0; pos < layout.count; ++pos) {
@@ -2382,6 +2704,25 @@ internal void draw_table(App *app, PlatformInput *input, s32 panel, View *view, 
 			}
 			u32 tint = (c > 0 && !cells.bright) ? (cells.dim ? COLOR_TEXT_FAINT : COLOR_TEXT_DIM) : color;
 			draw_text_fit(d, fonts, font, UI_FONT, cx + 8 + indent, ui_baseline(app, font, UI_FONT, y, row_h), w - 14 - indent, cells.text[c], tint);
+		}
+
+		// NOTE: right click opens in the editor: a source line in the diagram file, a node in its source link
+		if(hov && ButtonPressed(input->mouse[1])) {
+			app->layout.focused = panel;
+			view->cursor        = (s32)index;
+			if(row->kind == ROW_SOURCE_LINE) {
+				Diagram *dia = app->diagram;
+				if(!dia->file_path[0] || !path_has_extension(dia->file_path, ".dit.txt")) {
+					app_message(app, "the diagram is not a text file yet: :save name.dit.txt, then right click opens it at the line");
+				} else {
+					char abs[1024];
+					app_absolute_path(dia->file_path, abs, sizeof(abs));
+					app_open_file_at(app, abs, row->a + 1);
+					if(dia->dirty) app_message(app, "opened at line %u, but there are unsaved edits: the file's lines may differ (:w)", row->a + 1);
+				}
+			} else if(ref.node >= 0 && ref.node < (s32)app->diagram->node_count && app->diagram->nodes[ref.node].alive) {
+				app_open_link(app, ref.node, false);
+			}
 		}
 
 		if(hov && ButtonPressed(input->mouse[0])) {
@@ -2508,6 +2849,27 @@ internal b32 draw_bar(App *app, PlatformInput *input, s32 panel, s32 view_index,
 				draw_rect(d, Rect{left, rect.y0, left + w, rect.y1}, COLOR_TAB_ACTIVE, 0);
 				draw_text(d, fonts, FONT_MONO, size, left + 8, base, text, COLOR_ACCENT);
 				left += w + 10;
+			} else if(cells->hint && right - left > 24) {
+				// NOTE: whole pairs only, the ones that do not fit are left off
+				u64 at = 0;
+				while(at < text.size) {
+					u64 end = at;
+					while(end < text.size && !(text.data[end] == ' ' && end + 1 < text.size && text.data[end + 1] == ' ')) ++end;
+					String8 pair = ToString8Size(text.data + at, end - at);
+					u64     colon = 0;
+					while(colon + 1 < pair.size && !(pair.data[colon] == ':' && pair.data[colon + 1] == ' ')) ++colon;
+					if(colon + 1 >= pair.size) colon = pair.size;
+					String8 key  = ToString8Size(pair.data, colon);
+					String8 what = colon < pair.size ? ToString8Size(pair.data + colon + 2, pair.size - colon - 2) : str8_zero();
+					f32 kw = font_measure(fonts, FONT_MONO, size, key);
+					f32 ww = what.size ? font_measure(fonts, FONT_REGULAR, size, what) + 6 : 0;
+					if(left + kw + ww > right - 8) break;
+					draw_text(d, fonts, FONT_MONO, size, left, base, key, COLOR_TEXT);
+					if(what.size) draw_text(d, fonts, FONT_REGULAR, size, left + kw + 6, base, what, COLOR_TEXT_DIM);
+					left += kw + ww + 16;
+					at = end;
+					while(at < text.size && text.data[at] == ' ') ++at;
+				}
 			} else if(right - left > 24) {
 				left += draw_text_fit(d, fonts, FONT_REGULAR, size, left, base, right - left - 8, text, COLOR_TEXT_DIM) + 18;
 			}
@@ -2572,7 +2934,7 @@ internal void draw_panels(App *app, PlatformInput *input)
 		f32      total  = 0;
 		for(u32 t = 0; t < p->tab_count; ++t) {
 			titles[t] = view_title(tab_scratch.arena, &layout->views[p->tabs[t]]);
-			widths[t] = font_measure(fonts, FONT_REGULAR, tab_font, titles[t]) + 24;
+			widths[t] = font_measure(fonts, FONT_REGULAR, tab_font, titles[t]) + 24 + 16; // + the close x
 			total += widths[t] + 1;
 		}
 		f32 fit = (total > rect_w(bar) && total > 0) ? rect_w(bar) / total : 1.0f;
@@ -2586,8 +2948,25 @@ internal void draw_panels(App *app, PlatformInput *input)
 			b32     over   = ui_hovered(input, rect_intersect(tab, bar)) && !modal;
 			draw_rect(d, tab, active ? COLOR_TAB_ACTIVE : (over ? COLOR_TAB : COLOR_BG), 0);
 			if(active && focused) draw_rect(d, Rect{tab.x0, tab.y0, tab.x1, tab.y0 + 2}, COLOR_ACCENT, 0);
-			draw_text_fit(d, fonts, FONT_REGULAR, tab_font, tab.x0 + 12 * Min(fit, 1.0f), ui_baseline(app, FONT_REGULAR, tab_font, tab.y0, UI_TAB_H), w - 16, title,
+			// NOTE: the close x shows on the active tab and the one under the mouse
+			b32  with_x = (active || over) && w >= 52.0f;
+			Rect xr     = {tab.x1 - 18, tab.y0 + 3, tab.x1 - 4, tab.y1 - 3};
+			b32  x_hot  = with_x && over && ui_hovered(input, xr);
+			draw_text_fit(d, fonts, FONT_REGULAR, tab_font, tab.x0 + 12 * Min(fit, 1.0f), ui_baseline(app, FONT_REGULAR, tab_font, tab.y0, UI_TAB_H), w - 16 - (with_x ? 14 : 0), title,
 			              active ? (focused ? COLOR_ACCENT : COLOR_TEXT) : COLOR_TEXT_DIM);
+			if(with_x) {
+				if(x_hot) draw_rect(d, xr, COLOR_HOVER, 2);
+				f32 cx = (xr.x0 + xr.x1) * 0.5f, cy = (xr.y0 + xr.y1) * 0.5f;
+				u32 xc = x_hot ? COLOR_TEXT : COLOR_TEXT_FAINT;
+				draw_line(d, cx - 3.0f, cy - 3.0f, cx + 3.0f, cy + 3.0f, 1.2f, xc);
+				draw_line(d, cx - 3.0f, cy + 3.0f, cx + 3.0f, cy - 3.0f, 1.2f, xc);
+			}
+			if(x_hot && ButtonPressed(input->mouse[0])) {
+				draw_clip_pop(d);
+				scratch_end(&tab_scratch);
+				layout_close_view(layout, index, t);
+				return;
+			}
 
 			if(over && ButtonPressed(input->mouse[0])) {
 				p->active_tab    = t;
@@ -2740,7 +3119,7 @@ struct CommandDesc {
 	const char *name;
 	const char *args;
 	const char *help;
-	b32         takes_arg;
+	u32         takes_arg; // 0 none (or a free optional one), 1 required, 2 optional with choices
 };
 
 global_variable const CommandDesc ui_commands[] = {
@@ -2750,7 +3129,7 @@ global_variable const CommandDesc ui_commands[] = {
 	{"set",     "<name>=<value>",         "change any setting",                           1},
 	{"add",     "<kind> <name>",          "add a node (struct/class/iface/module/...)",   1},
 	{"connect", "<src_key> <dst_key>",    "connect two nodes by key",                     1},
-	{"layout",  "<layered|lr|force|grid>","auto-layout the diagram",                      1},
+	{"layout",  "[layered|lr|force|grid]","auto-layout the diagram",                      2},
 	{"route",   "<ortho|straight|bezier>","set default edge routing",                     1},
 	{"align",   "<left|right|top|bot|cx|cy|dh|dv>", "align or distribute selected nodes", 1},
 	{"tpl",     "<arch|ecs|microservices|compiler|uml|sequence|stress>", "load showcase template", 1},
@@ -2762,7 +3141,7 @@ global_variable const CommandDesc ui_commands[] = {
 	{"recover", "",                       "bring back the unsaved edits of the last session", 0},
 	{"messages","",                       "the message history",                          0},
 	{"open",    "<file>",                 "open .dit / .dit.txt / .mmd / .puml (or scan a folder)", 1},
-	{"e",       "[file]",                 "reload the open file (refuses with unsaved edits), or open one", 0},
+	{"e",       "[file]",                 "reload the open file (refuses with unsaved edits), or open one", 2},
 	{"e!",      "",                       "revert: reload the open file, dropping edits (u undoes)", 0},
 	{"revert",  "",                       "same as :e!",                                  0},
 	{"import",  "<file>",                 "merge a .dit.txt / .mmd / .puml into this diagram", 1},
@@ -2771,8 +3150,8 @@ global_variable const CommandDesc ui_commands[] = {
 	{"link",    "<path:line|url>",        "set the selected node's source link (empty clears)", 0},
 	{"browse",  "",                       "open the selected node's link online (gx)",    0},
 	{"src",     "",                       "open the selected node's file in the editor (gf)", 0},
-	{"repo",    "<url [ref]|detect|clear>", "where links open online (github / gitlab / ...)", 0},
-	{"root",    "<path>",                 "local checkout the links are relative to",     0},
+	{"repo",    "<url [ref]|detect|clear>", "where links open online (github / gitlab / ...)", 2},
+	{"root",    "<path>",                 "local checkout the links are relative to",     1},
 	{"copy",    "",                       "copy the selection (yy, Ctrl+C)",              0},
 	{"paste",   "",                       "paste at the view centre (p, Ctrl+V)",         0},
 	{"straighten", "",                    "remove the bends of the selected edges",       0},
@@ -2782,8 +3161,19 @@ global_variable const CommandDesc ui_commands[] = {
 	{"clear",   "",                       "clear the diagram",                            0},
 	{"columns", "",                       "restore hidden columns of focused table",      0},
 	{"reset",   "",                       "reset panel layout to default",                0},
+	{"close",   "",                       "close the focused tab (Ctrl+w c, middle click, the x on a tab)", 0},
+	{"only",    "",                       "close every other tab in the focused panel",   0},
 	{"zoom",    "<0.6-3>",                "set ui zoom",                                  1},
-	{"help",    "[topic]",                "open the manual (F1), jump to a topic",        0},
+	{"shape",   "<rect|rounded|ellipse|circle|diamond|hexagon|parallelogram|cylinder|text>", "turn the selection into a shape, or pick what s adds", 1},
+	{"text",    "[words]",                "a text label at the mouse (t)",                0},
+	{"ends",    "<start> [end]",          "edge heads: arrow filled triangle diamond circle, crow's foot one / zero-one / many / one-many / zero-many", 1},
+	{"line",    "<solid|dashed|dotted|default>", "line style of the selected edges",      1},
+	{"width",   "<n>",                    "line width of the selected edges (else the border width)", 1},
+	{"fill",    "<#rrggbb|default>",      "fill color of the selected nodes",             1},
+	{"textcolor","<#rrggbb|default>",     "text color of the selected nodes",             1},
+	{"font",    "<size|0>",               "text size of the selected shapes (0 = default)", 1},
+	{"tool",    "<select|line|pen>",      "what a left drag on the canvas does (w: line, b: pen)", 1},
+	{"help",    "[topic]",                "open the manual (F1), jump to a topic",        2},
 	{"q",       "",                       "quit (refuses with unsaved edits)",            0},
 };
 
@@ -2791,17 +3181,21 @@ typedef struct Completion Completion;
 struct Completion {
 	String8 text;
 	String8 detail;
-	u32     from;
-	char    suffix;
+	u32     from;   // byte offset in the input the completion replaces from (to the end)
+	char    suffix; // typed after it: ' ' when an argument follows, '=' for set, '/' for folders
+	b8      closed; // one of a fixed set: enter may complete a partial word to it
+	b8      recent; // from the command history
 };
 
-#define UI_MAX_COMPLETIONS 64
+#define UI_MAX_COMPLETIONS 96
 
 typedef struct CompletionList CompletionList;
 struct CompletionList {
 	Completion items[UI_MAX_COMPLETIONS];
 	u32        count;
 };
+
+internal char ascii_lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 
 internal u32 completion_match(const char *candidate, const char *token, u32 token_size)
 {
@@ -2811,19 +3205,114 @@ internal u32 completion_match(const char *candidate, const char *token, u32 toke
 	return str8_contains_nocase(c, token, token_size) ? 1 : 0;
 }
 
-internal u32 command_completions(App *app, Arena *arena, CompletionList *out)
+internal const CommandDesc *command_find(const char *name, u32 size)
+{
+	for(u32 i = 0; i < ArrayCount(ui_commands); ++i) {
+		if(strlen(ui_commands[i].name) == size && !strncmp(ui_commands[i].name, name, size)) return &ui_commands[i];
+	}
+	return NULL;
+}
+
+// NOTE: prefix matches first, then the ones that only contain the token, each in table order
+internal void completions_add(CompletionList *out, const char *const *names, const char *const *details, u32 count, const char *token, u32 token_size, u32 from, char suffix)
+{
+	for(u32 tier = 2; tier >= 1; --tier) {
+		for(u32 i = 0; i < count && out->count < UI_MAX_COMPLETIONS; ++i) {
+			if(completion_match(names[i], token, token_size) != tier) continue;
+			out->items[out->count++] = Completion{str8((char *)names[i]), str8((char *)(details ? details[i] : "")), from, suffix, 1, 0};
+		}
+	}
+}
+
+// NOTE: files and folders under what is typed so far. folders end in '/' and keep completing
+internal void completions_add_paths(Arena *arena, CompletionList *out, const char *arg, u32 alen, u32 from)
+{
+	char dir[512], part[256];
+	u32  slash = alen;
+	while(slash > 0 && arg[slash - 1] != '/' && arg[slash - 1] != '\\') --slash;
+	if(slash == 0) { dir[0] = '.'; dir[1] = 0; }
+	else { u32 n = Min(slash, (u32)sizeof(dir) - 1); MemCpy(dir, arg, n); dir[n] = 0; }
+	u32 plen = Min(alen - slash, (u32)sizeof(part) - 1);
+	MemCpy(part, arg + slash, plen);
+	part[plen] = 0;
+
+	u32 first = out->count;
+	u32 seen  = 0;
+#if PLATFORM_WINDOWS
+	WCHAR pattern[MAX_PATH * 2];
+	int   length = win32_utf8_to_wide(dir, -1, pattern, ArrayCount(pattern) - 3);
+	if(length > 0 && pattern[length - 1] == 0) --length;
+	pattern[length++] = L'\\';
+	pattern[length++] = L'*';
+	pattern[length]   = 0;
+	WIN32_FIND_DATAW data;
+	HANDLE find = FindFirstFileW(pattern, &data);
+	if(find == INVALID_HANDLE_VALUE) return;
+	do {
+		char name[MAX_PATH * 4];
+		win32_wide_to_utf8(data.cFileName, -1, name, sizeof(name));
+		b32 is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+	DIR *handle = opendir(dir);
+	if(!handle) return;
+	struct dirent *ent;
+	while((ent = readdir(handle)) != NULL) {
+		const char *name = ent->d_name;
+		b32 is_dir = (ent->d_type == DT_DIR);
+		if(ent->d_type == DT_LNK || ent->d_type == DT_UNKNOWN) {
+			char full[1024];
+			snprintf(full, sizeof(full), "%s/%s", dir, name);
+			struct stat st;
+			is_dir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+		}
+#endif
+		if(++seen > 4096 || out->count >= UI_MAX_COMPLETIONS) break;
+		if(!strcmp(name, ".") || !strcmp(name, "..")) continue;
+		if(name[0] == '.' && part[0] != '.') continue; // dot files only when asked for
+		if(plen && strncasecmp(name, part, plen) != 0) continue;
+		String8 text = ui_format(arena, "%.*s%s", (int)slash, arg, name);
+		out->items[out->count++] = Completion{text, str8((char *)(is_dir ? "folder" : "file")), from, (char)(is_dir ? '/' : 0), 0, 0};
+#if PLATFORM_WINDOWS
+	} while(FindNextFileW(find, &data));
+	FindClose(find);
+#else
+	}
+	closedir(handle);
+#endif
+	// folders first, then by name
+	for(u32 i = first + 1; i < out->count; ++i) {
+		Completion c = out->items[i];
+		u32 j = i;
+		while(j > first) {
+			Completion *p = &out->items[j - 1];
+			b32 p_dir = p->suffix == '/', c_dir = c.suffix == '/';
+			b32 after = (p_dir == c_dir) ? strcasecmp((char *)p->text.data, (char *)c.text.data) > 0 : (!p_dir && c_dir);
+			if(!after) break;
+			out->items[j] = *p;
+			--j;
+		}
+		out->items[j] = c;
+	}
+}
+
+internal u32 command_completions_for(App *app, Arena *arena, const char *in, u32 len, CompletionList *out)
 {
 	out->count = 0;
-	const char *in  = app->input;
-	u32         len = app->input_size;
-	u32         sp  = 0;
+	u32 sp = 0;
 	while(sp < len && in[sp] != ' ') ++sp;
 
 	if(sp == len) {
+		// NOTE: an empty bar offers what was run lately, then every command
+		if(len == 0) {
+			for(u32 i = 0; i < app->cmd_history_count && out->count < UI_MAX_COMPLETIONS; ++i) {
+				out->items[out->count++] = Completion{str8(app->cmd_history[i]), str8("recent"), 0, 0, 1, 1};
+			}
+		}
 		for(u32 tier = 2; tier >= 1; --tier) {
 			for(u32 i = 0; i < ArrayCount(ui_commands) && out->count < UI_MAX_COMPLETIONS; ++i) {
 				if(completion_match(ui_commands[i].name, in, len) == tier) {
-					out->items[out->count++] = Completion{str8((char *)ui_commands[i].name), ui_format(arena, "%s  %s", ui_commands[i].args, ui_commands[i].help), 0, (char)(ui_commands[i].takes_arg ? ' ' : 0)};
+					const CommandDesc *c = &ui_commands[i];
+					out->items[out->count++] = Completion{str8((char *)c->name), ui_format(arena, "%s%s%s", c->args, c->args[0] ? "   " : "", c->help), 0, (char)(c->takes_arg ? ' ' : 0), 1, 0};
 				}
 			}
 		}
@@ -2832,57 +3321,294 @@ internal u32 command_completions(App *app, Arena *arena, CompletionList *out)
 
 	u32 arg_from = sp + 1;
 	while(arg_from < len && in[arg_from] == ' ') ++arg_from;
-	const char *arg = in + arg_from;
+	const char *arg  = in + arg_from;
 	u32         alen = len - arg_from;
+	#define CMD_IS(name) (sp == sizeof(name) - 1 && !strncmp(in, name, sp))
 
-	if((sp == 4 && !strncasecmp(in, "view", 4)) || (sp == 2 && (!strncasecmp(in, "vs", 2) || !strncasecmp(in, "sp", 2)))) {
+	if(CMD_IS("view") || CMD_IS("vs") || CMD_IS("sp")) {
 		ViewType types[UI_MAX_VIEW_TYPES];
 		u32 n = view_types(types);
-		for(u32 i = 0; i < n && out->count < UI_MAX_COMPLETIONS; ++i) {
-			if(completion_match(types[i].name, arg, alen)) {
-				out->items[out->count++] = Completion{str8((char *)types[i].name), str8(types[i].kind == VIEW_SETTINGS ? "settings" : (types[i].kind == VIEW_PROFILER ? "profiler" : "view")), arg_from, 0};
+		const char *names[UI_MAX_VIEW_TYPES], *details[UI_MAX_VIEW_TYPES];
+		for(u32 i = 0; i < n; ++i) {
+			names[i]   = types[i].name;
+			details[i] = types[i].kind == VIEW_SETTINGS ? "settings" : (types[i].kind == VIEW_PROFILER ? "profiler" : "view");
+		}
+		completions_add(out, names, details, n, arg, alen, arg_from, 0);
+	} else if(CMD_IS("set")) {
+		u32 eq = arg_from;
+		while(eq < len && in[eq] != '=') ++eq;
+		if(eq == len) {
+			for(u32 tier = 2; tier >= 1; --tier) {
+				for(u32 i = 0; i < settings_desc_count() && out->count < UI_MAX_COMPLETIONS; ++i) {
+					SettingDesc *desc = settings_desc(i);
+					if(desc->kind == SETTING_KIND_SECTION || desc->kind == SETTING_KIND_ACTION || desc->kind == SETTING_KIND_INFO) continue;
+					if(completion_match(desc->name, arg, alen) == tier) {
+						String8 now_value = settings_format(arena, &app->settings, desc);
+						out->items[out->count++] = Completion{str8((char *)desc->name), ui_format(arena, "= %.*s", (int)now_value.size, now_value.data), arg_from, '=', 1, 0};
+					}
+				}
+			}
+		} else {
+			// NOTE: after the '=': the values a choice setting takes, the current one marked
+			SettingDesc *desc = NULL;
+			for(u32 i = 0; i < settings_desc_count(); ++i) {
+				SettingDesc *d = settings_desc(i);
+				if(strlen(d->name) == eq - arg_from && !strncmp(d->name, arg, eq - arg_from)) { desc = d; break; }
+			}
+			u32 vfrom = eq + 1;
+			if(desc && desc->kind == SETTING_KIND_BOOL) {
+				const char *names[] = {"on", "off"};
+				completions_add(out, names, NULL, 2, in + vfrom, len - vfrom, vfrom, 0);
+			} else if(desc && desc->names && desc->count) {
+				completions_add(out, desc->names, NULL, desc->count, in + vfrom, len - vfrom, vfrom, 0);
+			}
+			if(desc) {
+				String8 now = settings_format(arena, &app->settings, desc);
+				for(u32 i = 0; i < out->count; ++i) if(str8_is_match(out->items[i].text, now)) out->items[i].detail = str8("current");
 			}
 		}
-	} else if(sp == 3 && !strncasecmp(in, "set", 3)) {
-		const char *eq = NULL;
-		for(u32 i = arg_from; i < len; ++i) if(in[i] == '=') { eq = in + i; break; }
-		if(!eq) {
-			for(u32 i = 0; i < settings_desc_count() && out->count < UI_MAX_COMPLETIONS; ++i) {
-				SettingDesc *desc = settings_desc(i);
-				if(desc->kind == SETTING_KIND_SECTION || desc->kind == SETTING_KIND_ACTION || desc->kind == SETTING_KIND_INFO) continue;
-				if(completion_match(desc->name, arg, alen)) {
-					out->items[out->count++] = Completion{str8((char *)desc->name), settings_format(arena, &app->settings, desc), arg_from, '='};
+	} else if(CMD_IS("tpl")) {
+		const char *names[64], *details[64];
+		u32 n = Min(diagram_template_count(), 64u);
+		for(u32 i = 0; i < n; ++i) { names[i] = diagram_template_info(i)->name; details[i] = diagram_template_info(i)->description; }
+		completions_add(out, names, details, n, arg, alen, arg_from, 0);
+	} else if(CMD_IS("layout")) {
+		const char *modes[] = {"layered", "lr", "force", "grid", "sequence"};
+		const char *desc[]  = {"hierarchical top-down (Sugiyama)", "hierarchical left-to-right", "spring force-directed", "compact grid", "lifelines in a row, messages re-spaced"};
+		completions_add(out, modes, desc, ArrayCount(modes), arg, alen, arg_from, 0);
+	} else if(CMD_IS("route")) {
+		const char *modes[] = {"orthogonal", "straight", "bezier"};
+		const char *desc[]  = {"right angles around nodes", "direct lines", "smooth curves"};
+		completions_add(out, modes, desc, ArrayCount(modes), arg, alen, arg_from, 0);
+	} else if(CMD_IS("align")) {
+		const char *modes[] = {"left", "right", "top", "bot", "cx", "cy", "dh", "dv", "text-left", "text-center", "text-right", "text-auto"};
+		const char *desc[]  = {"left edges", "right edges", "top edges", "bottom edges", "centres on one vertical line", "centres on one horizontal line", "distribute horizontally", "distribute vertically",
+		                       "text to the left", "text centred", "text to the right", "text: centred in shapes, left in boxes"};
+		completions_add(out, modes, desc, ArrayCount(modes), arg, alen, arg_from, 0);
+	} else if(CMD_IS("shape")) {
+		completions_add(out, diagram_node_shape_names, NULL, SHAPE_COUNT, arg, alen, arg_from, 0);
+	} else if(CMD_IS("line")) {
+		completions_add(out, diagram_line_style_names, NULL, LINE_STYLE_COUNT, arg, alen, arg_from, 0);
+	} else if(CMD_IS("tool")) {
+		const char *modes[] = {"select", "line", "pen"};
+		const char *desc[]  = {"click, drag and resize", "drag a line: onto nodes it connects, elsewhere a loose end", "freehand strokes"};
+		completions_add(out, modes, desc, ArrayCount(modes), arg, alen, arg_from, 0);
+	} else if(CMD_IS("ends")) {
+		// NOTE: two heads: completes the word being typed
+		u32 word = len;
+		while(word > arg_from && in[word - 1] != ' ') --word;
+		b32 first = true;
+		for(u32 i = arg_from; i < word; ++i) if(in[i] != ' ') first = false;
+		const char *desc[EDGE_HEAD_COUNT] = {"what the kind says", "nothing", "open arrow", "filled arrow", "hollow triangle (inherits)",
+		                                     "filled diamond (composed of)", "hollow diamond (has)", "hollow circle", "filled dot",
+		                                     "crow's foot: exactly one", "crow's foot: one and only one", "crow's foot: zero or one",
+		                                     "crow's foot: many", "crow's foot: one or many", "crow's foot: zero or many"};
+		completions_add(out, diagram_edge_head_names, desc, EDGE_HEAD_COUNT, in + word, len - word, word, (char)(first ? ' ' : 0));
+	} else if(CMD_IS("repo")) {
+		const char *modes[] = {"detect", "clear"};
+		const char *desc[]  = {"read it from the git checkout", "forget the repo"};
+		completions_add(out, modes, desc, ArrayCount(modes), arg, alen, arg_from, 0);
+	} else if(CMD_IS("add")) {
+		u32 word = arg_from;
+		while(word < len && in[word] != ' ') ++word;
+		if(word == len) completions_add(out, diagram_node_kind_names, NULL, NODE_KIND_COUNT, arg, alen, arg_from, ' ');
+	} else if(CMD_IS("connect")) {
+		// NOTE: two node keys: completes the word being typed
+		u32 word = len;
+		while(word > arg_from && in[word - 1] != ' ') --word;
+		u32 words = 0;
+		for(u32 i = arg_from; i < word; ++i) if(in[i] == ' ' && (i == arg_from || in[i - 1] != ' ')) ++words;
+		Diagram *dia = app->diagram;
+		if(words < 2) {
+			for(u32 tier = 2; tier >= 1; --tier) {
+				for(u32 i = 0; i < dia->node_count && out->count < UI_MAX_COMPLETIONS; ++i) {
+					DiagramNode *n = &dia->nodes[i];
+					if(!n->alive || completion_match(n->key, in + word, len - word) != tier) continue;
+					out->items[out->count++] = Completion{str8(n->key), ui_format(arena, "%s  %s", node_kind_name(n->kind), n->name), word, (char)(words == 0 ? ' ' : 0), 1, 0};
 				}
 			}
 		}
-	} else if(sp == 3 && !strncasecmp(in, "tpl", 3)) {
-		for(u32 i = 0; i < diagram_template_count() && out->count < UI_MAX_COMPLETIONS; ++i) {
-			const DiagramTemplate *t = diagram_template_info(i);
-			if(completion_match(t->name, arg, alen)) out->items[out->count++] = Completion{str8((char *)t->name), str8((char *)t->description), arg_from, 0};
+	} else if(CMD_IS("help")) {
+		help_index();
+		u32 n = 0;
+		const char *names[64];
+		for(u32 line = 0; line < help_line_count && n < 64; ++line) {
+			String8 title = help_heading_title(line);
+			if(title.size) names[n++] = (const char *)ui_format(arena, "%.*s", (int)title.size, title.data).data;
 		}
-	} else if(sp == 6 && !strncasecmp(in, "layout", 6)) {
-		const char *modes[] = {"layered", "lr", "force", "grid", "sequence"};
-		const char *desc[]  = {"hierarchical top-down (Sugiyama)", "hierarchical left-to-right", "spring force-directed", "compact grid", "lifelines in a row, messages re-spaced"};
-		for(u32 i = 0; i < 5; ++i) if(completion_match(modes[i], arg, alen)) out->items[out->count++] = Completion{str8((char *)modes[i]), str8((char *)desc[i]), arg_from, 0};
-	} else if(sp == 5 && !strncasecmp(in, "route", 5)) {
-		const char *modes[] = {"orthogonal", "straight", "bezier"};
-		for(u32 i = 0; i < 3; ++i) if(completion_match(modes[i], arg, alen)) out->items[out->count++] = Completion{str8((char *)modes[i]), str8("edge routing"), arg_from, 0};
-	} else if(sp == 3 && !strncasecmp(in, "add", 3)) {
-		for(u32 i = 0; i < NODE_KIND_COUNT; ++i) if(completion_match(diagram_node_kind_names[i], arg, alen)) out->items[out->count++] = Completion{str8((char *)diagram_node_kind_names[i]), str8("node kind"), arg_from, ' '};
+		for(u32 i = 0; i < n; ++i) for(char *c = (char *)names[i]; *c; ++c) *c = ascii_lower(*c);
+		completions_add(out, names, NULL, n, arg, alen, arg_from, 0);
+	} else if(CMD_IS("open") || CMD_IS("import") || CMD_IS("scan") || CMD_IS("e") || CMD_IS("save") || CMD_IS("w") ||
+	          CMD_IS("wq") || CMD_IS("export") || CMD_IS("root")) {
+		b32 has_space = false;
+		for(u32 i = arg_from; i < len; ++i) if(in[i] == ' ') has_space = true;
+		if(!has_space) completions_add_paths(arena, out, arg, alen, arg_from);
 	}
+	#undef CMD_IS
 	return out->count;
 }
 
-internal void command_accept_completion(App *app, Completion *item)
+// NOTE: while tab cycles, the list is the one for the text before the first tab
+internal u32 command_completions(App *app, Arena *arena, CompletionList *out)
 {
-	u32 pos = Min(item->from, (u32)sizeof(app->input) - 1);
+	if(app->complete_cycling) return command_completions_for(app, arena, app->complete_base, app->complete_base_size, out);
+	return command_completions_for(app, arena, app->input, app->input_size, out);
+}
+
+internal void command_input_changed(App *app)
+{
+	app->result_cursor    = 0;
+	app->complete_first   = 0;
+	app->complete_picked  = false;
+	app->complete_cycling = false;
+}
+
+internal void command_fill(App *app, Completion *item)
+{
+	// cycling: the text before the replaced word comes from the base
+	if(app->complete_cycling) MemCpy(app->input, app->complete_base, Min(item->from, app->complete_base_size));
+	u32 pos  = Min(item->from, (u32)sizeof(app->input) - 1);
 	u32 take = Min((u32)item->text.size, (u32)sizeof(app->input) - 1 - pos);
 	MemCpy(app->input + pos, item->text.data, take);
 	pos += take;
 	if(item->suffix && pos + 1 < sizeof(app->input)) app->input[pos++] = item->suffix;
-	app->input_size    = pos; // completions replace to the end of the line
-	app->input_cursor  = pos;
-	app->result_cursor = 0;
+	app->input_size   = pos; // completions replace to the end of the line
+	app->input_cursor = pos;
+}
+
+internal void command_accept_completion(App *app, Completion *item)
+{
+	command_fill(app, item);
+	command_input_changed(app);
+}
+
+// NOTE: tab: one match completes; several complete as far as they agree; after that each tab
+// fills in the next one (shift+tab the previous), esc goes back to what was typed
+internal void command_tab(App *app, s32 dir)
+{
+	ScratchArena    sc   = ScratchGet();
+	CompletionList *list = PushStruct(sc.arena, CompletionList);
+	u32             cnt  = command_completions(app, sc.arena, list);
+	if(cnt == 0) { scratch_end(&sc); return; }
+	if(app->complete_cycling) {
+		app->result_cursor   = (app->result_cursor + dir + (s32)cnt) % (s32)cnt;
+		command_fill(app, &list->items[app->result_cursor]);
+	} else if(app->complete_picked || cnt == 1) {
+		command_accept_completion(app, &list->items[Clamp(app->result_cursor, 0, (s32)cnt - 1)]);
+	} else {
+		Completion *first = &list->items[0];
+		const char *token = app->input + first->from;
+		u32         tlen  = app->input_size - Min(first->from, app->input_size);
+		u32         agree = (u32)first->text.size;
+		for(u32 i = 1; i < cnt && agree; ++i) {
+			u32 k = 0;
+			while(k < agree && k < list->items[i].text.size && ascii_lower((char)list->items[i].text.data[k]) == ascii_lower((char)first->text.data[k])) ++k;
+			agree = (list->items[i].from == first->from) ? k : 0;
+		}
+		if(agree > tlen && first->text.size >= tlen && !strncasecmp((char *)first->text.data, token, tlen)) {
+			MemCpy(app->input + first->from, first->text.data, agree);
+			app->input_size   = first->from + agree;
+			app->input_cursor = app->input_size;
+			command_input_changed(app);
+		} else {
+			MemCpy(app->complete_base, app->input, app->input_size);
+			app->complete_base_size = app->input_size;
+			app->complete_cycling   = true;
+			app->complete_picked    = true;
+			app->result_cursor      = (dir > 0) ? 0 : (s32)cnt - 1;
+			command_fill(app, &list->items[app->result_cursor]);
+		}
+	}
+	scratch_end(&sc);
+}
+
+internal void command_history_push(App *app)
+{
+	if(app->input_size == 0) return;
+	char line[128];
+	u32  n = Min(app->input_size, (u32)sizeof(line) - 1);
+	MemCpy(line, app->input, n);
+	line[n] = 0;
+	while(n > 0 && line[n - 1] == ' ') line[--n] = 0;
+	if(!n) return;
+	u32 at = 0;
+	while(at < app->cmd_history_count && strcmp(app->cmd_history[at], line) != 0) ++at;
+	if(at == app->cmd_history_count) at = Min(app->cmd_history_count, (u32)UI_CMD_HISTORY - 1);
+	if(app->cmd_history_count < UI_CMD_HISTORY && at == app->cmd_history_count) ++app->cmd_history_count;
+	for(u32 i = at; i > 0; --i) MemCpy(app->cmd_history[i], app->cmd_history[i - 1], sizeof(app->cmd_history[0]));
+	MemCpy(app->cmd_history[0], line, n + 1);
+}
+
+internal void command_run(App *app);
+
+// NOTE: enter. a highlight that was moved on purpose wins; a partial word that only one fixed choice
+// can mean is finished first; a command missing its argument keeps the bar open; else run the text
+internal void command_enter(App *app, s32 pick = -1)
+{
+	ScratchArena    sc   = ScratchGet();
+	CompletionList *list = PushStruct(sc.arena, CompletionList);
+	u32             cnt  = command_completions(app, sc.arena, list);
+	Completion     *item = NULL;
+	if(pick >= 0 && pick < (s32)cnt) {
+		item = &list->items[pick];
+		if(app->complete_cycling) app->complete_cycling = false;
+		command_fill(app, item);
+	} else if(app->complete_cycling && cnt) {
+		item = &list->items[Clamp(app->result_cursor, 0, (s32)cnt - 1)];
+		app->complete_cycling = false;
+	} else if(app->complete_picked && cnt) {
+		item = &list->items[Clamp(app->result_cursor, 0, (s32)cnt - 1)];
+		command_fill(app, item);
+	} else if(app->input_size == 0) {
+		app->overlay = UI_OVERLAY_NONE;
+		scratch_end(&sc);
+		return;
+	} else if(cnt) {
+		Completion *top   = &list->items[Clamp(app->result_cursor, 0, (s32)cnt - 1)];
+		const char *token = app->input + Min(top->from, app->input_size);
+		u32         tlen  = app->input_size - Min(top->from, app->input_size);
+		Completion *exact = NULL;
+		for(u32 i = 0; i < cnt; ++i) {
+			if(list->items[i].from == top->from && list->items[i].text.size == tlen && !strncasecmp((char *)list->items[i].text.data, token, tlen)) { exact = &list->items[i]; break; }
+		}
+		if(exact) {
+			if(exact->suffix == '=' || exact->suffix == '/') { command_fill(app, exact); item = exact; }
+		} else if(top->closed && tlen > 0 && top->text.size >= tlen && !strncasecmp((char *)top->text.data, token, tlen)) {
+			command_fill(app, top);
+			item = top;
+		}
+	}
+	command_input_changed(app);
+
+	// NOTE: stay open when an argument still has to be typed
+	b32 stay = item && item->suffix && !item->recent;
+	if(stay && item->suffix == ' ') {
+		u32 sp = 0;
+		while(sp < app->input_size && app->input[sp] != ' ') ++sp;
+		const CommandDesc *c = (item->from == 0) ? command_find(app->input, sp) : NULL;
+		stay = (c && c->takes_arg != 0) || item->from > 0; // optional choices: shown, enter again runs
+		if(c && c->takes_arg == 2) stay = false;
+	}
+	if(!stay) {
+		u32 sp = 0;
+		while(sp < app->input_size && app->input[sp] != ' ') ++sp;
+		u32 arg = sp;
+		while(arg < app->input_size && app->input[arg] == ' ') ++arg;
+		const CommandDesc *c = command_find(app->input, sp);
+		if(c && c->takes_arg == 1 && arg >= app->input_size) {
+			if(app->input_size == sp && sp + 1 < sizeof(app->input)) app->input[app->input_size++] = ' ';
+			app->input_cursor = app->input_size;
+			app_message(app, "usage: :%s %s", c->name, c->args);
+			stay = true;
+		}
+	}
+	scratch_end(&sc);
+	if(stay) return;
+	while(app->input_size > 0 && app->input[app->input_size - 1] == ' ') --app->input_size;
+	app->input_cursor = Min(app->input_cursor, app->input_size);
+	app->overlay = UI_OVERLAY_NONE;
+	command_history_push(app);
+	command_run(app);
 }
 
 //- opening files (the :open command and drag and drop)
@@ -3128,6 +3854,109 @@ internal void app_handle_drops(App *app, PlatformInput *input)
 	}
 }
 
+internal u32 command_parse_color(const char *t, b32 *ok)
+{
+	*ok = true;
+	if(!t[0] || !strcmp(t, "default") || !strcmp(t, "none") || !strcmp(t, "0")) return 0;
+	const char *at = (t[0] == '#') ? t + 1 : t;
+	u32 n = (u32)strlen(at);
+	if(n != 6 && n != 8) { *ok = false; return 0; }
+	for(u32 i = 0; i < n; ++i) { char c = at[i]; if(!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) { *ok = false; return 0; } }
+	u32 v = (u32)strtoul(at, NULL, 16);
+	return n == 6 ? (v << 8) | 0xFF : v;
+}
+
+// NOTE: the drawing commands. they act on every selected node / edge (the active one counts)
+internal void command_style(App *app, const char *cmd, const char *arg)
+{
+	Diagram *dia = app->diagram;
+	char a1[48] = {}, a2[48] = {};
+	const char *rest = dsl_read_quoted(arg, a1, sizeof(a1));
+	dsl_read_quoted(rest, a2, sizeof(a2));
+	u32 nodes = 0, edges = 0;
+	for(u32 i = 0; i < dia->node_count; ++i) if(dia->nodes[i].alive && (dia->nodes[i].selected || (s32)i == app->active_node)) ++nodes;
+	for(u32 i = 0; i < dia->edge_count; ++i) if(dia->edges[i].alive && (dia->edges[i].selected || (s32)i == app->active_edge)) ++edges;
+	#define EACH_NODE for(u32 i = 0; i < dia->node_count; ++i) if(dia->nodes[i].alive && (dia->nodes[i].selected || (s32)i == app->active_node))
+	#define EACH_EDGE for(u32 i = 0; i < dia->edge_count; ++i) if(dia->edges[i].alive && (dia->edges[i].selected || (s32)i == app->active_edge))
+
+	if(!strcmp(cmd, "tool")) {
+		if(!strcmp(a1, "line"))      app->canvas_tool = TOOL_LINE;
+		else if(!strcmp(a1, "pen"))  app->canvas_tool = TOOL_PEN;
+		else                         app->canvas_tool = TOOL_SELECT;
+		app_message(app, "%s tool", app->canvas_tool == TOOL_LINE ? "line" : (app->canvas_tool == TOOL_PEN ? "pen" : "select"));
+	} else if(!strcmp(cmd, "text")) {
+		View *cv = find_canvas_view(app);
+		b32 mouse = app->canvas_last_wx != 0.0f || app->canvas_last_wy != 0.0f;
+		s32 ni = canvas_add_shape_at(app, mouse ? app->canvas_last_wx : (cv ? cv->cam_x : 0.0f), mouse ? app->canvas_last_wy : (cv ? cv->cam_y : 0.0f), SHAPE_TEXT, dsl_skip_ws(arg));
+		if(ni >= 0 && arg[0]) app->overlay = UI_OVERLAY_NONE;
+	} else if(!strcmp(cmd, "shape")) {
+		s32 sh = node_shape_parse(a1);
+		if(sh < 0) { app_message(app, "shapes: rect rounded ellipse circle diamond hexagon parallelogram cylinder text"); return; }
+		app->shape_tool = sh == SHAPE_TEXT ? app->shape_tool : (u32)sh;
+		if(!nodes) { app_message(app, "s now adds a %s", node_shape_name((u32)sh)); return; }
+		diagram_push_undo(dia);
+		EACH_NODE {
+			DiagramNode *n = &dia->nodes[i];
+			if(n->kind == NODE_POINT || n->kind == NODE_SKETCH || n->kind == NODE_MODULE) continue;
+			// NOTE: a box becomes a shape: its name stays, the sections stay in the file (kind h/l brings them back)
+			n->kind  = NODE_SHAPE;
+			n->shape = (u32)sh;
+			n->manual_size = false;
+			diagram_measure_node(dia, (s32)i);
+		}
+		++dia->version;
+		app_message(app, "shape: %s", node_shape_name((u32)sh));
+	} else if(!strcmp(cmd, "ends")) {
+		if(!edges) { app_message(app, "select an edge first"); return; }
+		s32 h1 = a1[0] ? edge_head_parse(a1) : -1, h2 = a2[0] ? edge_head_parse(a2) : -1;
+		if(h1 < 0 || (a2[0] && h2 < 0)) { app_message(app, "heads: none arrow filled triangle diamond odiamond circle dot one only-one zero-one many one-many zero-many (or 1 0..1 1..* 0..* || o{ |{)"); return; }
+		diagram_push_undo(dia);
+		EACH_EDGE {
+			dia->edges[i].src_head = (u32)h1;
+			if(h2 >= 0) dia->edges[i].dst_head = (u32)h2;
+		}
+		++dia->version;
+		app_message(app, "ends: %s  %s", edge_head_name((u32)h1), h2 >= 0 ? edge_head_name((u32)h2) : "");
+	} else if(!strcmp(cmd, "line")) {
+		s32 ls = -1;
+		for(u32 k = 0; k < LINE_STYLE_COUNT; ++k) if(!strcasecmp(a1, line_style_name(k))) ls = (s32)k;
+		if(ls < 0 || !edges) { app_message(app, edges ? "line: solid dashed dotted default" : "select an edge first"); return; }
+		diagram_push_undo(dia);
+		EACH_EDGE dia->edges[i].line_style = (u32)ls;
+		++dia->version;
+	} else if(!strcmp(cmd, "width")) {
+		f32 w = Clamp((f32)atof(a1), 0.0f, 24.0f);
+		if(!edges && !nodes) { app_message(app, "select something first"); return; }
+		diagram_push_undo(dia);
+		EACH_EDGE dia->edges[i].width = w;
+		if(!edges) EACH_NODE dia->nodes[i].border_width = w;
+		++dia->version;
+	} else if(!strcmp(cmd, "fill") || !strcmp(cmd, "textcolor")) {
+		b32 ok;
+		u32 c = command_parse_color(a1, &ok);
+		if(!ok || !nodes) { app_message(app, nodes ? "a color: #rrggbb, #rrggbbaa or default" : "select a node first"); return; }
+		diagram_push_undo(dia);
+		EACH_NODE { if(cmd[0] == 'f') dia->nodes[i].fill = c; else dia->nodes[i].text_color = c; }
+		++dia->version;
+	} else if(!strcmp(cmd, "font")) {
+		if(!nodes) { app_message(app, "select a node first"); return; }
+		diagram_push_undo(dia);
+		EACH_NODE { dia->nodes[i].font_size = Clamp((f32)atof(a1), 0.0f, 120.0f); diagram_measure_node(dia, (s32)i); }
+		++dia->version;
+	} else if(!strcmp(cmd, "align")) {
+		// NOTE: :align left / right / top ... lines nodes up (the layout command), :align text-left etc. the text
+		s32 ta = -1;
+		if(!strncmp(a1, "text-", 5)) for(u32 k = 0; k < TEXT_ALIGN_COUNT; ++k) if(!strcasecmp(a1 + 5, text_align_name(k))) ta = (s32)k;
+		if(ta < 0) { app_message(app, "text alignment: text-left text-center text-right text-auto"); return; }
+		diagram_push_undo(dia);
+		EACH_NODE dia->nodes[i].text_align = (u32)ta;
+		++dia->version;
+	}
+	dia->dirty = true;
+	#undef EACH_NODE
+	#undef EACH_EDGE
+}
+
 internal void command_run(App *app)
 {
 	Diagram *dia = app->diagram;
@@ -3179,7 +4008,7 @@ internal void command_run(App *app)
 		else if(!strncasecmp(arg, "bez", 3))   dia->default_routing = ROUTE_BEZIER;
 		app->settings.default_routing = dia->default_routing;
 		app_message(app, "routing: %s", edge_routing_name(dia->default_routing));
-	} else if(!strcmp(text, "align") && arg) {
+	} else if(!strcmp(text, "align") && arg && strncmp(arg, "text-", 5) != 0) {
 		diagram_push_undo(dia);
 		if(!strcasecmp(arg, "left")) diagram_align_selected(dia, ALIGN_LEFT);
 		else if(!strcasecmp(arg, "right")) diagram_align_selected(dia, ALIGN_RIGHT);
@@ -3193,9 +4022,15 @@ internal void command_run(App *app)
 		char kind_s[32] = {};
 		const char *rest = dsl_read_quoted(arg, kind_s, sizeof(kind_s));
 		rest = dsl_skip_ws(rest);
-		s32 k = dsl_match_node_kind(kind_s);
-		if(k < 0) { k = NODE_STRUCT; rest = arg; }
+		s32 k  = dsl_match_node_kind(kind_s);
+		s32 sh = (k < 0) ? node_shape_parse(kind_s) : -1;
 		View *cv = find_canvas_view(app);
+		if(sh >= 0 || k == NODE_SHAPE) {
+			canvas_add_shape_at(app, cv ? cv->cam_x : 100.0f, cv ? cv->cam_y : 100.0f, sh >= 0 ? (u32)sh : app->shape_tool, rest);
+			if(rest[0]) app->overlay = UI_OVERLAY_NONE; // the text was given: nothing to type
+			return;
+		}
+		if(k < 0) { k = NODE_STRUCT; rest = arg; }
 		diagram_push_undo(dia);
 		s32 ni = diagram_add_node(dia, (NodeKind)k, rest[0] ? rest : node_kind_name((u32)k), cv ? cv->cam_x - 100.0f : 100.0f, cv ? cv->cam_y - 40.0f : 100.0f);
 		if(ni >= 0) {
@@ -3215,7 +4050,8 @@ internal void command_run(App *app)
 			s32 ek = k3[0] ? dsl_match_edge_sym(k3) : (s32)app->canvas_connect_kind;
 			if(ek < 0) ek = EDGE_ASSOCIATION;
 			diagram_push_undo(dia);
-			diagram_add_edge(dia, a, b, (EdgeKind)ek, "");
+			s32 ei = diagram_add_edge(dia, a, b, (EdgeKind)ek, "");
+			if(!k3[0]) edge_new_defaults(dia, ei);
 			app_message(app, "connected %s %s %s", k1, edge_kind_symbol((u32)ek), k2);
 		} else {
 			app_message(app, "node key not found (check Source view for keys)");
@@ -3367,6 +4203,36 @@ internal void command_run(App *app)
 		if(v >= 0) app->layout.views[v].column_count = 0;
 	} else if(!strcmp(text, "reset")) {
 		ui_layout_default(&app->layout);
+	} else if(!strcmp(text, "shape") || !strcmp(text, "text") || !strcmp(text, "tool") || !strcmp(text, "ends") || !strcmp(text, "line") ||
+	          !strcmp(text, "width") || !strcmp(text, "fill") || !strcmp(text, "textcolor") || !strcmp(text, "font") || !strcmp(text, "align")) {
+		command_style(app, text, arg ? arg : "");
+	} else if(!strcmp(text, "close") || !strcmp(text, "clo")) {
+		Layout *layout = &app->layout;
+		Panel  *p      = &layout->panels[layout->focused];
+		if(p->kind == PANEL_LEAF && p->tab_count && !panel_is_bar(layout, layout->focused)) {
+			ScratchArena sc    = ScratchGet();
+			String8      title = view_title(sc.arena, &layout->views[p->tabs[p->active_tab]]);
+			app_message(app, "closed %.*s  (:view <name> opens it again, :reset brings the default layout back)", (int)title.size, title.data);
+			scratch_end(&sc);
+			layout_close_view(layout, layout->focused, p->active_tab);
+		} else {
+			app_message(app, "no tab to close here");
+		}
+	} else if(!strcmp(text, "only") || !strcmp(text, "on")) {
+		Layout *layout = &app->layout;
+		Panel  *p      = &layout->panels[layout->focused];
+		if(p->kind == PANEL_LEAF && p->tab_count > 1) {
+			u8  keep   = p->tabs[p->active_tab];
+			u32 closed = 0;
+			for(u32 t = p->tab_count; t-- > 0;) {
+				if(p->tabs[t] == keep) continue;
+				layout->views[p->tabs[t]].kind = VIEW_NONE;
+				layout_remove_tab(layout, layout->focused, t);
+				++closed;
+			}
+			p->active_tab = 0;
+			app_message(app, "closed %u other tab(s)", closed);
+		}
 	} else if(text[0]) {
 		app_message(app, "not a command: %s", text);
 	}
@@ -3414,15 +4280,21 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 
 	CompletionList *completions = NULL;
 	u32             shown       = (app->overlay == UI_OVERLAY_SEARCH) ? Min(app->result_count, 12u) : 0;
+	u32             ccount      = 0;
+	const CommandDesc *usage    = NULL; // the typed command, for its usage line
 	if(app->overlay == UI_OVERLAY_COMMAND) {
 		completions        = PushStruct(scratch.arena, CompletionList);
-		u32 count          = command_completions(app, scratch.arena, completions);
-		app->result_cursor = (count == 0) ? 0 : Clamp(app->result_cursor, 0, (s32)count - 1);
-		shown              = Min(count, 12u);
+		ccount             = command_completions(app, scratch.arena, completions);
+		app->result_cursor = (ccount == 0) ? 0 : Clamp(app->result_cursor, 0, (s32)ccount - 1);
+		shown              = Min(ccount, 10u);
+		u32 sp = 0;
+		while(sp < app->input_size && app->input[sp] != ' ') ++sp;
+		if(sp < app->input_size) usage = command_find(app->input, sp);
 	}
+	b32 footer = (app->overlay == UI_OVERLAY_COMMAND);
 
-	f32  w   = Min(600.0f, rect_w(window) - 40);
-	f32  h   = 40 + (f32)shown * UI_ROW_H + (shown ? 6 : 0);
+	f32  w   = Min(680.0f, rect_w(window) - 40);
+	f32  h   = 40 + (f32)shown * UI_ROW_H + (shown ? 6 : 0) + (footer ? UI_ROW_H + 4 : 0) + ((footer && usage) ? UI_ROW_H : 0);
 	Rect box = {window.x0 + (rect_w(window) - w) * 0.5f, window.y0 + rect_h(window) * 0.16f, 0, 0};
 	box.x1   = box.x0 + w;
 	box.y1   = box.y0 + h;
@@ -3446,25 +4318,106 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 		f32  caret = input_draw(app, FONT_MONO, size, field, field.x0, base, COLOR_TEXT);
 		f32  cw    = (app->input_cursor >= app->input_size) ? 8.0f : 1.5f;
 		draw_clip_push(d, field);
+		// NOTE: ghost text after the caret: the rest of the highlighted completion (tab or right
+		// arrow takes it), or what the command expects next
+		if(completions && app->input_cursor >= app->input_size && !app->complete_cycling && (app->input_size > 0 || app->complete_picked)) {
+			String8 ghost = {};
+			if(ccount) {
+				Completion *c    = &completions->items[app->result_cursor];
+				u32         tlen = app->input_size - Min(c->from, app->input_size);
+				if(c->text.size > tlen && !strncasecmp((char *)c->text.data, app->input + c->from, tlen)) ghost = ToString8Size(c->text.data + tlen, c->text.size - tlen);
+			} else if(usage && app->input_size > 0 && app->input[app->input_size - 1] == ' ') {
+				u32 sp = 0;
+				while(sp < app->input_size && app->input[sp] != ' ') ++sp;
+				b32 only = true;
+				for(u32 i = sp; i < app->input_size; ++i) if(app->input[i] != ' ') only = false;
+				if(only) ghost = str8((char *)usage->args);
+			}
+			if(ghost.size) draw_text(d, fonts, FONT_MONO, size, caret + 1, base, ghost, COLOR_TEXT_FAINT);
+		}
 		draw_rect(d, Rect{caret + 1, box.y0 + 11, caret + 1 + cw, box.y0 + 29}, 0xFFFFFF99u, 0);
 		draw_clip_pop(d);
 	}
 
 	f32 y = box.y0 + 40;
 	if(completions) {
-		u32 first = (app->result_cursor >= (s32)shown) ? (u32)app->result_cursor - shown + 1 : 0;
+		// NOTE: the list scrolls (wheel, or the highlight leaving it), the highlight stays in view
+		Rect list = {box.x0 + 4, y, box.x1 - 4, y + (f32)shown * UI_ROW_H};
+		s32  max_first = (s32)ccount - (s32)shown;
+		local_persist s32 seen_cursor = -1;
+		if(ui_hovered(input, list) && input->scroll_y != 0.0f) {
+			app->complete_first += (input->scroll_y > 0) ? 2 : -2;
+		} else if(seen_cursor != app->result_cursor) {
+			if(app->result_cursor < app->complete_first) app->complete_first = app->result_cursor;
+			if(app->result_cursor >= app->complete_first + (s32)shown) app->complete_first = app->result_cursor - (s32)shown + 1;
+		}
+		seen_cursor = app->result_cursor;
+		// NOTE: an empty bar has no highlight until one is picked, enter just closes it
+		b32 lit = app->input_size > 0 || app->complete_picked || app->complete_cycling;
+		app->complete_first = Clamp(app->complete_first, 0, Max(max_first, 0));
+
 		for(u32 row = 0; row < shown; ++row) {
-			u32         index = first + row;
+			u32         index = (u32)app->complete_first + row;
 			Completion *item  = &completions->items[index];
-			Rect        rect  = {box.x0 + 4, y, box.x1 - 4, y + UI_ROW_H};
-			if((s32)index == app->result_cursor) draw_rect(d, rect, COLOR_SELECTED, 0);
-			if(ui_clicked(input, rect)) command_accept_completion(app, item);
-			f32 b    = ui_baseline(app, FONT_MONO, UI_FONT, y, UI_ROW_H);
-			f32 name = draw_text(d, fonts, FONT_MONO, UI_FONT, rect.x0 + 10, b, item->text, COLOR_TEXT);
-			f32 dx   = Max(name + 24, rect_w(rect) * 0.28f);
-			draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, rect.x0 + dx, b, rect_w(rect) - dx - 10, item->detail, COLOR_TEXT_DIM);
+			Rect        rect  = {box.x0 + 4, y, box.x1 - 10, y + UI_ROW_H};
+			b32         cur   = lit && (s32)index == app->result_cursor;
+			b32         hov   = ui_hovered(input, rect);
+			if(cur) draw_rect(d, rect, COLOR_SELECTED, 0);
+			else if(hov) draw_rect(d, rect, COLOR_HOVER, 0);
+			if(cur) draw_rect(d, Rect{rect.x0, rect.y0, rect.x0 + 2, rect.y1}, COLOR_ACCENT, 0);
+			f32 b = ui_baseline(app, FONT_MONO, UI_FONT, y, UI_ROW_H);
+			f32 x = rect.x0 + 10;
+
+			// the part that matched what is typed, in the accent color
+			const char *token = app->complete_cycling ? app->complete_base + Min(item->from, app->complete_base_size) : app->input + Min(item->from, app->input_size);
+			u32         tlen  = app->complete_cycling ? app->complete_base_size - Min(item->from, app->complete_base_size) : app->input_size - Min(item->from, app->input_size);
+			u64         at    = item->text.size;
+			if(tlen && tlen <= item->text.size) {
+				for(u64 k = 0; k + tlen <= item->text.size; ++k) if(!strncasecmp((char *)item->text.data + k, token, tlen)) { at = k; break; }
+			}
+			if(at < item->text.size) {
+				x += draw_text(d, fonts, FONT_MONO, UI_FONT, x, b, ToString8Size(item->text.data, at), COLOR_TEXT);
+				x += draw_text(d, fonts, FONT_MONO, UI_FONT, x, b, ToString8Size(item->text.data + at, tlen), COLOR_ACCENT);
+				x += draw_text(d, fonts, FONT_MONO, UI_FONT, x, b, ToString8Size(item->text.data + at + tlen, item->text.size - at - tlen), COLOR_TEXT);
+			} else {
+				x += draw_text(d, fonts, FONT_MONO, UI_FONT, x, b, item->text, COLOR_TEXT);
+			}
+			if(item->suffix == '/') x += draw_text(d, fonts, FONT_MONO, UI_FONT, x, b, str8("/"), COLOR_TEXT_DIM);
+			f32 dx = Max(x - rect.x0 + 20, rect_w(rect) * 0.26f);
+			draw_text_fit(d, fonts, item->recent ? FONT_MONO : FONT_REGULAR, UI_FONT_SMALL, rect.x0 + dx, b, rect_w(rect) - dx - 10, item->detail, item->recent ? COLOR_TEXT_FAINT : COLOR_TEXT_DIM);
+			y += UI_ROW_H;
+			if(hov && ButtonPressed(input->mouse[0])) { command_enter(app, (s32)index); break; }
+		}
+		if(ccount > shown && shown) {
+			f32 track = (f32)shown * UI_ROW_H;
+			f32 th    = Max(track * (f32)shown / (f32)ccount, 14.0f);
+			f32 ty    = list.y0 + (track - th) * ((f32)app->complete_first / (f32)Max(max_first, 1));
+			draw_rect(d, Rect{box.x1 - 7, ty, box.x1 - 4, ty + th}, COLOR_TRACK, 0);
+		}
+		if(shown) y += 6;
+
+		if(usage) {
+			f32 b = ui_baseline(app, FONT_MONO, UI_FONT_SMALL, y, UI_ROW_H);
+			f32 x = box.x0 + 14;
+			x += draw_text(d, fonts, FONT_MONO, UI_FONT_SMALL, x, b, ui_format(scratch.arena, ":%s %s", usage->name, usage->args), COLOR_TEXT);
+			draw_text_fit(d, fonts, FONT_REGULAR, UI_FONT_SMALL, x + 14, b, box.x1 - x - 28, str8((char *)usage->help), COLOR_TEXT_DIM);
 			y += UI_ROW_H;
 		}
+
+		// footer: where in the list, and the keys that do something right now
+		Rect foot = {box.x0 + 1, y + 2, box.x1 - 1, box.y1 - 1};
+		draw_rect(d, foot, COLOR_PANEL, 0);
+		draw_rect(d, Rect{foot.x0, foot.y0, foot.x1, foot.y0 + 1}, COLOR_PANEL_EDGE, 0);
+		f32 fb = ui_baseline(app, FONT_MONO, UI_FONT_SMALL, foot.y0, rect_h(foot));
+		String8 where = !ccount ? str8("no matches") : (lit ? ui_format(scratch.arena, "%d / %u", app->result_cursor + 1, ccount) : ui_format(scratch.arena, "%u", ccount));
+		f32 ww = draw_text(d, fonts, FONT_MONO, UI_FONT_SMALL, foot.x0 + 13, fb, where, COLOR_TEXT_FAINT);
+		const char *keys = app->complete_cycling ? "tab / shift+tab  next / prev    enter  take it    esc  undo"
+		                 : (ccount ? "tab  complete    up / down  pick    enter  run    esc  close"
+		                           : "enter  run    esc  close");
+		String8 ks  = str8((char *)keys);
+		f32     kw  = font_measure(fonts, FONT_MONO, UI_FONT_SMALL, ks);
+		f32     kx  = Max(foot.x1 - 13 - kw, foot.x0 + 13 + ww + 20);
+		draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, kx, fb, foot.x1 - 13 - kx, ks, COLOR_TEXT_DIM);
 		shown = 0;
 	}
 	for(u32 index = 0; index < shown; ++index) {
@@ -3616,14 +4569,26 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 		b32 ctrl = (event->mods & PLATFORM_MOD_CTRL) != 0;
 
 		if(sym == XKB_KEY_Escape || (ctrl && (sym == XKB_KEY_bracketleft || sym == XKB_KEY_c))) {
+			// NOTE: esc while tab cycles puts back what was typed, the next one closes
+			if(app->overlay == UI_OVERLAY_COMMAND && app->complete_cycling) {
+				MemCpy(app->input, app->complete_base, app->complete_base_size);
+				app->input_size   = app->complete_base_size;
+				app->input_cursor = app->input_size;
+				command_input_changed(app);
+				continue;
+			}
 			app->overlay = UI_OVERLAY_NONE;
 			return;
 		}
 		if(sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+			if(app->overlay == UI_OVERLAY_COMMAND) {
+				command_enter(app);
+				if(app->overlay == UI_OVERLAY_COMMAND) continue;
+				return;
+			}
 			UIOverlay ov = app->overlay;
 			app->overlay = UI_OVERLAY_NONE;
 			if(ov == UI_OVERLAY_SEARCH && app->result_count > 0) search_accept(app, app->results[app->result_cursor]);
-			else if(ov == UI_OVERLAY_COMMAND) command_run(app);
 			else if(ov == UI_OVERLAY_EDIT) edit_accept(app);
 			return;
 		}
@@ -3642,23 +4607,50 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 			input_insert(app, clean, n);
 			scratch_end(&sc);
 			if(app->overlay == UI_OVERLAY_SEARCH) search_update(app);
-			if(app->overlay == UI_OVERLAY_COMMAND) app->result_cursor = 0;
-			continue;
-		}
-		if(input_edit_key(app, sym, event->mods)) {
-			if(app->overlay == UI_OVERLAY_COMMAND) app->result_cursor = 0;
+			if(app->overlay == UI_OVERLAY_COMMAND) command_input_changed(app);
 			continue;
 		}
 		if(app->overlay == UI_OVERLAY_COMMAND) {
-			ScratchArena    sc   = ScratchGet();
-			CompletionList *list = PushStruct(sc.arena, CompletionList);
-			u32             cnt  = command_completions(app, sc.arena, list);
-			if(sym == XKB_KEY_Tab && cnt) command_accept_completion(app, &list->items[Clamp(app->result_cursor, 0, (s32)cnt - 1)]);
+			b32 shift = (event->mods & PLATFORM_MOD_SHIFT) != 0;
+			if(sym == XKB_KEY_Tab && !shift) { command_tab(app, 1); continue; }
+			if(sym == XKB_KEY_ISO_Left_Tab || (sym == XKB_KEY_Tab && shift)) { command_tab(app, -1); continue; }
+			if(sym == XKB_KEY_Right && !ctrl && !app->complete_cycling && app->input_cursor >= app->input_size) {
+				// NOTE: right arrow at the end takes the ghost text, like a shell
+				ScratchArena    sc   = ScratchGet();
+				CompletionList *list = PushStruct(sc.arena, CompletionList);
+				u32             cnt  = command_completions(app, sc.arena, list);
+				b32             took = false;
+				if(cnt) {
+					Completion *c    = &list->items[Clamp(app->result_cursor, 0, (s32)cnt - 1)];
+					u32         tlen = app->input_size - Min(c->from, app->input_size);
+					if(c->text.size > tlen && !strncasecmp((char *)c->text.data, app->input + c->from, tlen)) { command_accept_completion(app, c); took = true; }
+				}
+				scratch_end(&sc);
+				if(took) continue;
+			}
 			s32 step = 0;
 			if(sym == XKB_KEY_Down || (ctrl && (sym == XKB_KEY_n || sym == XKB_KEY_j))) step = 1;
-			if(sym == XKB_KEY_Up || sym == XKB_KEY_ISO_Left_Tab || (ctrl && (sym == XKB_KEY_p || sym == XKB_KEY_k))) step = -1;
-			if(step && cnt) app->result_cursor = (app->result_cursor + step + (s32)cnt) % (s32)cnt;
-			scratch_end(&sc);
+			if(sym == XKB_KEY_Up   || (ctrl && (sym == XKB_KEY_p || sym == XKB_KEY_k))) step = -1;
+			if(sym == XKB_KEY_Page_Down) step = 8;
+			if(sym == XKB_KEY_Page_Up)   step = -8;
+			if(step) {
+				ScratchArena    sc   = ScratchGet();
+				CompletionList *list = PushStruct(sc.arena, CompletionList);
+				u32             cnt  = command_completions(app, sc.arena, list);
+				if(cnt) {
+					s32 next = app->result_cursor + step;
+					if(!app->complete_picked && app->input_size == 0) next = (step > 0) ? 0 : (s32)cnt - 1; // first pick on an empty bar
+					if(step == 1 || step == -1) next = (next + (s32)cnt) % (s32)cnt; // arrows wrap, pages stop
+					app->result_cursor   = Clamp(next, 0, (s32)cnt - 1);
+					app->complete_picked = true;
+					if(app->complete_cycling) command_fill(app, &list->items[app->result_cursor]);
+				}
+				scratch_end(&sc);
+				continue;
+			}
+		}
+		if(input_edit_key(app, sym, event->mods)) {
+			if(app->overlay == UI_OVERLAY_COMMAND) command_input_changed(app);
 			continue;
 		}
 		s32 move = 0;
@@ -3669,7 +4661,7 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 
 	if(!app->overlay_opened && input->text_size > 0 && !(input->mods & PLATFORM_MOD_CTRL)) {
 		input_insert(app, (const char *)input->text, input->text_size);
-		if(app->overlay == UI_OVERLAY_COMMAND) app->result_cursor = 0;
+		if(app->overlay == UI_OVERLAY_COMMAND) command_input_changed(app);
 	}
 	if(app->overlay == UI_OVERLAY_SEARCH) search_update(app);
 }
@@ -3946,7 +4938,7 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 
 		//- global non-ctrl shortcuts
 		if(sym == XKB_KEY_colon) {
-			app->overlay = UI_OVERLAY_COMMAND; app->overlay_opened = true; app->input_size = 0; app->result_cursor = 0;
+			app->overlay = UI_OVERLAY_COMMAND; app->overlay_opened = true; app->input_size = 0; app->input_cursor = 0; command_input_changed(app);
 			continue;
 		}
 		if(sym == XKB_KEY_slash || sym == XKB_KEY_question) {
@@ -3955,6 +4947,7 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 		}
 		if(sym == XKB_KEY_u) { app_undo(app); app->count = 0; continue; }
 		if(sym == XKB_KEY_F) { dia->focus_mode = !dia->focus_mode; app_message(app, "focus mode: %s", dia->focus_mode ? "on" : "off"); app->count = 0; continue; }
+		if(sym == XKB_KEY_Escape && app->canvas_tool != TOOL_SELECT) { app->canvas_tool = TOOL_SELECT; app_message(app, "select tool"); app->count = 0; continue; }
 		if(sym == XKB_KEY_Escape) { diagram_clear_selection(dia); app->active_node = app->active_edge = -1; app->message[0] = 0; app->count = 0; continue; }
 		if(sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) { delete_selected(app); app->count = 0; continue; }
 		if(sym == XKB_KEY_q) { app_quit(app, false); if(app->quit) { scratch_end(&scratch); return; } app->count = 0; continue; }
@@ -4006,6 +4999,16 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 					app_message(app, "edge tool: %s (%s) — drag a port or right-drag a node", edge_kind_name(app->canvas_connect_kind), edge_kind_symbol(app->canvas_connect_kind));
 					break;
 				case XKB_KEY_a: canvas_add_node_at(app, app->canvas_last_wx, app->canvas_last_wy); break;
+				case XKB_KEY_s: canvas_add_shape_at(app, app->canvas_last_wx, app->canvas_last_wy, app->shape_tool, ""); break;
+				case XKB_KEY_t: canvas_add_shape_at(app, app->canvas_last_wx, app->canvas_last_wy, SHAPE_TEXT, ""); break;
+				case XKB_KEY_w:
+					app->canvas_tool = (app->canvas_tool == TOOL_LINE) ? TOOL_SELECT : TOOL_LINE;
+					app_message(app, app->canvas_tool == TOOL_LINE ? "line tool: drag to draw a line (onto nodes it connects, elsewhere the end stays loose)  e: arrow kind  esc: done" : "select tool");
+					break;
+				case XKB_KEY_b:
+					app->canvas_tool = (app->canvas_tool == TOOL_PEN) ? TOOL_SELECT : TOOL_PEN;
+					app_message(app, app->canvas_tool == TOOL_PEN ? "pen: drag to draw  esc: done" : "select tool");
+					break;
 				case XKB_KEY_c:
 					if(app->active_node >= 0 && dia->nodes[app->active_node].alive) {
 						diagram_push_undo(dia);
@@ -4151,6 +5154,10 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 	app->canvas_hover_node = -1;
 	app->canvas_hover_edge = -1;
 	app->canvas_near_node  = -1;
+	app->canvas_hover_view = -1;
+	if(app->diagram) ++app->diagram->route_epoch; // edge end slots are rechecked once a frame
+	app->hover             = app->hover_next;
+	app->hover_next        = HoverRef{HOVER_NONE, -1, -1};
 	ui_settings        = &app->settings;
 	ui_theme           = app->settings;
 
@@ -4213,4 +5220,7 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 
 	app->pan_to_active = false;
 	if(app->profiler && app->profiler->sampling) app->ticking = true;
+	// NOTE: views drawn before the hovered one saw the old hover: one more frame catches them up
+	HoverRef *a = &app->hover, *b = &app->hover_next;
+	if(a->kind != b->kind || a->index != b->index || a->node != b->node) app->animating = true;
 }

@@ -11,6 +11,34 @@ internal b32     diagram_save_binary(Diagram *d, const char *path);
 internal b32     diagram_load_binary(Diagram *d, const char *path);
 
 internal String8 diagram_to_dsl(Arena *arena, Diagram *d);
+
+// NOTE: who wrote each part of the DSL: a mark covers the text from its offset to the next mark
+typedef enum DslOwnerKind {
+	DSL_OWNER_NONE,
+	DSL_OWNER_DIAGRAM,
+	DSL_OWNER_NODE,
+	DSL_OWNER_SECTION,
+	DSL_OWNER_MEMBER,
+	DSL_OWNER_EDGE,
+} DslOwnerKind;
+
+typedef struct DslMark DslMark;
+struct DslMark {
+	u64 offset;
+	u32 kind;  // DslOwnerKind
+	s32 index; // node / section / member / edge
+	s32 node;  // the node a section or member belongs to (-1 for edges)
+};
+
+typedef struct DslMarks DslMarks;
+struct DslMarks {
+	DslMark *items;
+	u32      count;
+	u32      cap;
+};
+
+internal String8 diagram_to_dsl_marked(Arena *arena, Diagram *d, DslMarks *out);
+internal DslMark dsl_mark_at(DslMarks *marks, u64 offset);
 internal String8 diagram_selection_to_dsl(Arena *arena, Diagram *d, s32 also_node, u32 *out_nodes);
 internal b32     diagram_append_dsl(Diagram *d, String8 text); // paste: adds, never clears
 internal const char *dsl_skip_ws(const char *p);
