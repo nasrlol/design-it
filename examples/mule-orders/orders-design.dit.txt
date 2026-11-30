@@ -1,0 +1,52 @@
+diagram "Mule Orders — source-linked architecture" routing=orthogonal repo="https://github.com/nasrlol/design-it" ref="main" root="../.."
+doc """
+  A Mule 4 order API used to exercise links from a design to XML, RAML, DataWeave and Java.
+  Select a component and use gf for its local source or gx for its repository source.
+"""
+
+module "HTTP API" id=api tag=edge link="examples/mule-orders/src/main/resources/api/orders-api.raml:1" {
+  interface "Orders RAML" id=raml stereo="REST contract" link="examples/mule-orders/src/main/resources/api/orders-api.raml:1" {
+    section "resources" {
+      + POST /orders : Order
+      + GET /orders/{orderId} : Order
+      + GET /orders : Order[]
+    }
+  }
+  system "APIkit Router" id=router stereo="orders-api-main" link="examples/mule-orders/src/main/mule/orders-api.xml:12"
+}
+
+module "Order application" id=application tag=core link="examples/mule-orders/src/main/mule/orders-impl.xml:14" {
+  system "Create Order" id=create stereo="orchestration flow" link="examples/mule-orders/src/main/mule/orders-impl.xml:14" {
+    section "pipeline" {
+      + validate
+      + calculate price
+      + reserve stock
+      + charge payment
+      + persist
+      + publish event
+    }
+  }
+  class "OrderValidator" id=validator stereo="Java" link="examples/mule-orders/src/main/java/com/example/orders/OrderValidator.java:8"
+  class "PriceCalculator" id=pricing stereo="Java" link="examples/mule-orders/src/main/java/com/example/orders/PriceCalculator.java:8"
+  system "Read Orders" id=reads stereo="query flows" link="examples/mule-orders/src/main/mule/orders-impl.xml:65"
+}
+
+module "Integrations" id=integrations tag=external {
+  system "Inventory API" id=inventory stereo="HTTPS" link="examples/mule-orders/src/main/mule/inventory-client.xml:10"
+  system "Payment API" id=payment stereo="HTTPS" link="examples/mule-orders/src/main/mule/payment-client.xml:12"
+  storage "Orders DB" id=database stereo="PostgreSQL" link="examples/mule-orders/src/main/mule/orders-impl.xml:48"
+  system "Orders Queue" id=queue stereo="Anypoint MQ" link="examples/mule-orders/src/main/mule/notifications.xml:12"
+  system "Shipping" id=shipping stereo="event consumer" link="examples/mule-orders/src/main/mule/notifications.xml:18"
+}
+
+router ==> create : "POST /orders"
+router ==> reads : "GET /orders"
+create ..> validator : "validates"
+create ..> pricing : "prices"
+create ==> inventory : "reserve / compensate"
+create ==> payment : "idempotent charge"
+create ==> database : "insert confirmed order"
+create ~> queue : "order.created"
+reads ==> database : "select"
+queue ~> shipping : "manual acknowledgement"
+shipping ==> inventory : "create shipment"

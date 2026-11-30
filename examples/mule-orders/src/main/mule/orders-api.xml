@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- the HTTP edge: one listener, APIkit routes each RAML resource to its implementation flow -->
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:apikit="http://www.mulesoft.org/schema/mule/mule-apikit"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/mule-apikit http://www.mulesoft.org/schema/mule/mule-apikit/current/mule-apikit.xsd">
+
+	<flow name="orders-api-main">
+		<http:listener config-ref="orders-api-listener" path="/api/*">
+			<http:response statusCode="#[vars.httpStatus default 200]">
+				<http:headers>#[vars.outboundHeaders default {}]</http:headers>
+			</http:response>
+			<http:error-response statusCode="#[vars.httpStatus default 500]">
+				<http:body>#[payload]</http:body>
+			</http:error-response>
+		</http:listener>
+		<apikit:router config-ref="orders-api-config"/>
+		<error-handler ref="api-error-handler"/>
+	</flow>
+
+	<flow name="post:\orders:application\json:orders-api-config">
+		<flow-ref name="create-order-flow"/>
+	</flow>
+
+	<flow name="get:\orders\(orderId):orders-api-config">
+		<flow-ref name="get-order-flow"/>
+	</flow>
+
+	<flow name="get:\orders:orders-api-config">
+		<flow-ref name="list-orders-flow"/>
+	</flow>
+</mule>

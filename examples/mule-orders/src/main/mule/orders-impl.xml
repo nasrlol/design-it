@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- what an order goes through: validate, price, reserve stock, charge, store, announce -->
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:java="http://www.mulesoft.org/schema/mule/java"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/java http://www.mulesoft.org/schema/mule/java/current/mule-java.xsd">
+
+	<flow name="create-order-flow">
+		<logger level="INFO" message="#['create order for customer ' ++ (payload.customerId default '?')]"/>
+		<set-variable variableName="order" value="#[payload]"/>
+		<set-variable variableName="orderId" value="#[payload.id]"/>
+
+		<!-- 1. validate: required fields, positive quantities, known currency -->
+		<java:invoke-static class="com.example.orders.OrderValidator" method="validate(java.util.Map)">
+			<java:args>#[{ order: payload }]</java:args>
+		</java:invoke-static>
+
+		<!-- 2. price: line totals, discount, tax -->
+		<java:invoke-static class="com.example.orders.PriceCalculator" method="total(java.util.Map)" target="pricing">
+			<java:args>#[{ order: payload }]</java:args>
+		</java:invoke-static>
+
+		<!-- 3. reserve stock before taking money -->
+		<flow-ref name="reserve-stock-subflow" target="reservation"/>
+
+		<!-- 4. charge the customer; a failure releases the reservation -->
+		<try>
+			<flow-ref name="charge-payment-subflow" target="charge"/>
+			<error-handler>
+				<on-error-propagate type="PAYMENT:DECLINED">
+					<flow-ref name="release-stock-subflow"/>
+				</on-error-propagate>
+			</error-handler>
+		</try>
+
+		<!-- 5. persist -->
+		<ee:transform>
+			<ee:message>
+				<ee:set-payload resource="dw/order-to-db.dwl"/>
+			</ee:message>
+		</ee:transform>
+		<db:insert config-ref="orders-db">
+			<db:sql>INSERT INTO orders (id, customer_id, status, total_cents, currency, reservation_id, charge_id)
+			        VALUES (:id, :customerId, 'CONFIRMED', :totalCents, :currency, :reservationId, :chargeId)</db:sql>
+			<db:input-parameters>#[payload]</db:input-parameters>
+		</db:insert>
+
+		<!-- 6. tell the rest of the company -->
+		<flow-ref name="publish-order-created-subflow"/>
+
+		<set-variable variableName="httpStatus" value="201"/>
+		<ee:transform>
+			<ee:message>
+				<ee:set-payload resource="dw/db-to-order.dwl"/>
+			</ee:message>
+		</ee:transform>
+	</flow>
+
+	<flow name="get-order-flow">
+		<db:select config-ref="orders-db">
+			<db:sql>SELECT * FROM orders WHERE id = :id</db:sql>
+			<db:input-parameters>#[{ id: attributes.uriParams.orderId }]</db:input-parameters>
+		</db:select>
+		<choice>
+			<when expression="#[isEmpty(payload)]">
+				<raise-error type="ORDERS:NOT_FOUND" description="no such order"/>
+			</when>
+		</choice>
+		<ee:transform>
+			<ee:message>
+				<ee:set-payload resource="dw/db-to-order.dwl"/>
+			</ee:message>
+		</ee:transform>
+	</flow>
+
+	<flow name="list-orders-flow">
+		<db:select config-ref="orders-db">
+			<db:sql>SELECT * FROM orders WHERE customer_id = :customer ORDER BY created_at DESC LIMIT 50</db:sql>
+			<db:input-parameters>#[{ customer: attributes.queryParams.customerId }]</db:input-parameters>
+		</db:select>
+		<ee:transform>
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload map (row) -> { id: row.id, status: row.status, total: row.total_cents / 100 }]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+	</flow>
+</mule>

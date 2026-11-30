@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- the warehouse system: reserve and release stock for an order's lines -->
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+	<sub-flow name="reserve-stock-subflow">
+		<until-successful maxRetries="3" millisBetweenRetries="500">
+			<http:request config-ref="inventory-http" method="POST" path="/v2/reservations">
+				<http:body>#[output application/json --- { orderId: payload.id, lines: payload.lines map { sku: $.sku, qty: $.quantity } }]</http:body>
+			</http:request>
+		</until-successful>
+		<choice>
+			<when expression="#[payload.status == 'PARTIAL']">
+				<raise-error type="INVENTORY:OUT_OF_STOCK" description="#['short on ' ++ joinBy(payload.missing, ', ')]"/>
+			</when>
+		</choice>
+	</sub-flow>
+
+	<sub-flow name="release-stock-subflow">
+		<http:request config-ref="inventory-http" method="DELETE" path="#['/v2/reservations/' ++ vars.reservation.id]"/>
+		<logger level="WARN" message="#['released reservation ' ++ vars.reservation.id]"/>
+	</sub-flow>
+</mule>

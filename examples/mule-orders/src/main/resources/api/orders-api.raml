@@ -1,0 +1,55 @@
+#%RAML 1.0
+title: Orders API
+version: v1
+mediaType: application/json
+
+types:
+  OrderLine:
+    type: object
+    properties:
+      sku: string
+      quantity: integer
+      unitPriceCents: integer
+  OrderRequest:
+    type: object
+    properties:
+      id: string
+      customerId: string
+      currency:
+        type: string
+        enum: [EUR, USD, GBP]
+      lines: OrderLine[]
+  Order:
+    type: object
+    properties:
+      id: string
+      customerId?: string
+      status: string
+      totalCents: integer
+      currency?: string
+
+/orders:
+  post:
+    body:
+      application/json:
+        type: OrderRequest
+    responses:
+      201:
+        body:
+          application/json: Order
+  get:
+    queryParameters:
+      customerId: string
+    responses:
+      200:
+        body:
+          application/json: Order[]
+  /{orderId}:
+    get:
+      responses:
+        200:
+          body:
+            application/json: Order
+        404:
+          body:
+            application/json

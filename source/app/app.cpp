@@ -1014,13 +1014,19 @@ internal int app_input_test(App *app, Arena *arena)
 	// no q (quit), no ctrl (save writes the file), no text: keys that move, select, open and close
 	const u32 keys[] = {XKB_KEY_Escape, XKB_KEY_Escape, XKB_KEY_Return, XKB_KEY_h, XKB_KEY_j, XKB_KEY_k, XKB_KEY_l, XKB_KEY_Up,
 	                    XKB_KEY_Down, XKB_KEY_Tab, XKB_KEY_space, XKB_KEY_slash, XKB_KEY_u, XKB_KEY_i, XKB_KEY_Delete, XKB_KEY_f};
+	const char *env_wide = getenv("DESIGN_IT_FUZZ_WIDE");
+	b32 wide = env_wide && env_wide[0] == '1';
+	const u32 wide_keys[] = {XKB_KEY_z, XKB_KEY_r, XKB_KEY_c, XKB_KEY_x, XKB_KEY_v, XKB_KEY_d, XKB_KEY_a, XKB_KEY_Tab, XKB_KEY_w, XKB_KEY_h, XKB_KEY_l,
+	                         XKB_KEY_u, XKB_KEY_D, XKB_KEY_H, XKB_KEY_J, XKB_KEY_K, XKB_KEY_L, XKB_KEY_y, XKB_KEY_p, XKB_KEY_P, XKB_KEY_c,
+	                         XKB_KEY_s, XKB_KEY_t, XKB_KEY_b, XKB_KEY_I, XKB_KEY_F, XKB_KEY_BackSpace, XKB_KEY_Return, XKB_KEY_q,
+	                         XKB_KEY_A, XKB_KEY_m, XKB_KEY_G, XKB_KEY_5, XKB_KEY_Left, XKB_KEY_Right, XKB_KEY_Escape, XKB_KEY_equal, XKB_KEY_minus};
 	u32 before = t.failures;
 	for(u32 s = 0; s < steps && t.failures - before < 8; ++s) {
 		seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
 		u32 r = (u32)(seed >> 11);
 		f32 x = (f32)(r % 1600u), y = (f32)((r >> 11) % 1000u);
 		if(r % 5u < 3u) { x = cr.x0 + (f32)(r % (u32)Max(rect_w(cr), 1.0f)); y = cr.y0 + (f32)((r >> 9) % (u32)Max(rect_h(cr), 1.0f)); }
-		switch((r >> 20) % 9u) {
+		switch((r >> 20) % (wide ? 14u : 9u)) {
 			case 0: case 1: it_log(&t, "move %.0f,%.0f", x, y); it_move(&t, x, y); break;
 			case 2: it_click(&t, 0, x, y); break;
 			case 3: it_click(&t, 1, x, y); break;
@@ -1034,6 +1040,19 @@ internal int app_input_test(App *app, Arena *arena)
 			case 7: t.in.scroll_y = (f32)((int)((r >> 4) % 5u) - 2); it_log(&t, "wheel %.0f", t.in.scroll_y); it_frame(&t); break;
 			case 8: t.in.scroll_px_x = (f32)((int)((r >> 4) % 41u) - 20); t.in.scroll_px_y = (f32)((int)((r >> 9) % 41u) - 20);
 			        t.in.scroll_end = ((r >> 15) & 3u) == 0; it_log(&t, "swipe %.0f,%.0f%s", t.in.scroll_px_x, t.in.scroll_px_y, t.in.scroll_end ? " end" : ""); it_frame(&t); break;
+			// wide: ctrl / shift shortcuts (undo, redo, copy, paste, duplicate, select all, panels), typed text,
+			// double clicks, pinch. never save / open / quit / open links / the command line
+			case 9: case 10: it_key(&t, wide_keys[(r >> 6) % ArrayCount(wide_keys)], ((r >> 2) & 1u) ? PLATFORM_MOD_CTRL : 0); break;
+			case 11: {
+				u32 len = 1 + (r >> 4) % 6u;
+				for(u32 i = 0; i < len; ++i) t.in.text[i] = (u8)("abc xyz_09"[(r >> (i * 3)) % 10u]);
+				t.in.text_size = len; it_log(&t, "text %.*s", (int)len, (char *)t.in.text); it_frame(&t);
+			} break;
+			case 12: { // double click
+				it_move(&t, x, y); app->last_click_ns = 0;
+				it_button(&t, 0, true); it_button(&t, 0, false); it_button(&t, 0, true); it_button(&t, 0, false);
+			} break;
+			case 13: t.in.pinch = ((f32)((int)((r >> 4) % 21u) - 10)) * 0.05f; it_log(&t, "pinch %.2f", t.in.pinch); it_frame(&t); break;
 		}
 		// the camera wanders: back to the diagram now and then
 		if(s % 200u == 199u) { t.view->cam_fit_pending = true; it_frame(&t); }

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- events: order-created goes out on a queue, the shipping service picks it up -->
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:anypoint-mq="http://www.mulesoft.org/schema/mule/anypoint-mq"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/anypoint-mq http://www.mulesoft.org/schema/mule/anypoint-mq/current/mule-anypoint-mq.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+	<sub-flow name="publish-order-created-subflow">
+		<anypoint-mq:publish config-ref="orders-mq" destination="${mq.ordersCreated}">
+			<anypoint-mq:body>#[output application/json --- { type: 'order.created', orderId: vars.order.id, total: vars.pricing.totalCents, at: now() }]</anypoint-mq:body>
+		</anypoint-mq:publish>
+	</sub-flow>
+
+	<flow name="shipping-listener-flow">
+		<anypoint-mq:subscriber config-ref="orders-mq" destination="${mq.ordersCreated}" acknowledgementMode="MANUAL"/>
+		<http:request config-ref="inventory-http" method="POST" path="/v2/shipments">
+			<http:body>#[output application/json --- { orderId: payload.orderId }]</http:body>
+		</http:request>
+		<anypoint-mq:ack config-ref="orders-mq" ackToken="#[attributes.ackToken]"/>
+	</flow>
+</mule>

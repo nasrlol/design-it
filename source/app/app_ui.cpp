@@ -5808,7 +5808,7 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 			continue;
 		}
 		if(sym == XKB_KEY_slash || sym == XKB_KEY_question) {
-			app->overlay = UI_OVERLAY_SEARCH; app->overlay_opened = true; app->input_size = 0; app->result_count = 0; app->result_cursor = 0;
+			app->overlay = UI_OVERLAY_SEARCH; app->overlay_opened = true; app->input_size = 0; app->input_cursor = 0; app->result_count = 0; app->result_cursor = 0;
 			continue;
 		}
 		if(sym == XKB_KEY_u) { app_undo(app); app->count = 0; continue; }

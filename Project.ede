@@ -1,0 +1,10 @@
+;; Object design-it
+;; EDE Project Files are auto generated: Do Not Edit
+(ede-proj-project "design-it"
+  :file "Project.ede"
+  :name "design-it"
+  :targets nil
+  :configurations '("debug" "release")
+  :object-name "design-it"
+  :makefile-type Makefile
+  :configuration-variables '("debug" (("DEBUG" . "1"))))

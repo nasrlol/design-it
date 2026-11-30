@@ -1,7 +1,7 @@
 #ifndef APP_H
 #define APP_H
 
-#define DESIGN_IT_VERSION "0.4.0" // keep in step with package.nix
+#define DESIGN_IT_VERSION "0.5.0" // keep in step with package.nix
 
 typedef struct AppArgs AppArgs;
 struct AppArgs {

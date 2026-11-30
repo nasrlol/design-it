@@ -1,0 +1,14 @@
+http:
+  port: "8081"
+db:
+  url: "jdbc:postgresql://localhost:5432/orders"
+  user: "orders"
+inventory:
+  host: "localhost"
+  port: "8443"
+payment:
+  host: "payments.example.test"
+mq:
+  url: "https://mq-us-east-1.anypoint.mulesoft.com/api/v1"
+  clientId: "replace-me"
+  ordersCreated: "orders-created"
