@@ -193,6 +193,7 @@ internal void x11_handle_key(X11State *state, XKeyEvent *key)
 	input->mods = mods;
 	// NOTE: XK_ISO_Left_Tab is what xkb gives for shift+tab too, XLookupKeysym may give plain tab
 	if(keysym == XK_Tab && (mods & PLATFORM_MOD_SHIFT)) keysym = XK_ISO_Left_Tab;
+	if(keysym != NoSymbol) platform_key_held(input, key->keycode, (u32)keysym, true);
 	if(keysym != NoSymbol && input->key_count < PLATFORM_MAX_KEY_EVENTS) {
 		PlatformKeyEvent *event = &input->keys[input->key_count++];
 		event->keysym           = (u32)keysym;
@@ -222,6 +223,7 @@ internal void x11_handle_event(X11State *state, XEvent *event)
 		case KeyRelease: {
 			input->changed = true;
 			x11_set_key_down(state, event->xkey.keycode, false);
+			platform_key_held(input, event->xkey.keycode, 0, false);
 			input->mods = x11_mods(event->xkey.state);
 		} break;
 		case ButtonPress:
@@ -273,6 +275,7 @@ internal void x11_handle_event(X11State *state, XEvent *event)
 			input->focused = false;
 			input->mods    = 0;
 			MemSetZero(state->keys_down, sizeof(state->keys_down));
+			input->held_count = 0;
 			if(state->ic) XUnsetICFocus(state->ic);
 		} break;
 		case ConfigureNotify: {
@@ -476,6 +479,7 @@ internal b32 x11_window_open(PlatformWindow *window, WindowParams params)
 	// NOTE: no synthetic KeyRelease between autorepeated presses
 	Bool supported = False;
 	XkbSetDetectableAutoRepeat(display, True, &supported);
+	state->input.held_known = true;
 
 	//- cursors, core font names (no libXcursor needed)
 	const unsigned int shapes[8] = {68 /* left_ptr */, 60 /* hand2 */, 52 /* fleur */, 108 /* sb_h_double_arrow */,

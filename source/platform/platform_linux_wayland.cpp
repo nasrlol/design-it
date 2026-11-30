@@ -91,6 +91,7 @@ internal void wayland_keyboard_leave(void *data, struct wl_keyboard *keyboard, u
 	state->input.changed = true;
 	state->input.focused = false;
 	state->repeat_key    = 0;
+	state->input.held_count = 0;
 }
 
 internal void wayland_keyboard_key(void *data, struct wl_keyboard *keyboard, u32 serial, u32 time, u32 key, u32 key_state)
@@ -100,6 +101,7 @@ internal void wayland_keyboard_key(void *data, struct wl_keyboard *keyboard, u32
 	state->input_serial  = serial;
 	b32           pressed = (key_state == WL_KEYBOARD_KEY_STATE_PRESSED);
 
+	if(state->xkb_state) platform_key_held(&state->input, key, xkb_state_key_get_one_sym(state->xkb_state, key + 8), pressed);
 	if(pressed) {
 		wayland_emit_key(state, key, false);
 		if(state->repeat_rate > 0 && state->xkb_keymap && xkb_keymap_key_repeats(state->xkb_keymap, key + 8)) {
@@ -661,6 +663,7 @@ internal b32 wayland_window_open(PlatformWindow *window, WindowParams params)
 	state->scale       = 1;
 	state->repeat_rate = 25;
 	state->repeat_delay_ms = 600;
+	state->input.held_known = true;
 	state->xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 
 	state->display = wl_display_connect(NULL);

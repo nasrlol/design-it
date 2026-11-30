@@ -65,6 +65,14 @@ struct PlatformInput {
 	f32 scroll_px_x, scroll_px_y; // touchpad scroll this frame in pixels, 1:1 with the fingers (also in scroll_x/y as notches)
 	b32 scroll_end;               // the fingers left the touchpad this frame: where kinetic scrolling starts
 
+	// NOTE: keys held down right now (state, not events: they carry over between frames), for motion
+	// that runs while a key is held instead of stepping on each auto-repeat. held_known = the platform
+	// fills these (wayland, x11); elsewhere only key events
+	u32 held_keys[8];  // keysyms, as they were when pressed
+	u32 held_codes[8]; // the platform's keycodes, which the release matches
+	u32 held_count;
+	b32 held_known;
+
 	PlatformKeyEvent keys[PLATFORM_MAX_KEY_EVENTS];
 	u32 key_count;
 	u8  text[128]; // utf8 typed this frame
@@ -80,6 +88,29 @@ struct PlatformInput {
 	f32  drop_x;
 	f32  drop_y;
 };
+
+internal inline void platform_key_held(PlatformInput *input, u32 code, u32 keysym, b32 down)
+{
+	for(u32 i = 0; i < input->held_count; ++i) {
+		if(input->held_codes[i] != code) continue;
+		if(down) { input->held_keys[i] = keysym; return; }
+		input->held_codes[i] = input->held_codes[input->held_count - 1];
+		input->held_keys[i]  = input->held_keys[input->held_count - 1];
+		--input->held_count;
+		return;
+	}
+	if(down && input->held_count < ArrayCount(input->held_keys)) {
+		input->held_codes[input->held_count] = code;
+		input->held_keys[input->held_count]  = keysym;
+		++input->held_count;
+	}
+}
+
+internal inline b32 platform_key_is_held(PlatformInput *input, u32 keysym)
+{
+	for(u32 i = 0; i < input->held_count; ++i) if(input->held_keys[i] == keysym) return true;
+	return false;
+}
 
 typedef enum PlatformCursor {
 	PLATFORM_CURSOR_DEFAULT,

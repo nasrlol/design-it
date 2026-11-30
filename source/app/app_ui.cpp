@@ -1598,7 +1598,7 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 			else if(app->canvas_tool == TOOL_LINE) mode = "LINE";
 			else if(app->canvas_tool == TOOL_PEN) mode = "PEN";
 			else if(app->canvas_tool == TOOL_PLACE) mode = "PLACE";
-			else if(app->canvas_drag == CANVAS_DRAG_CONNECT) mode = "CONNECT";
+			else if(app->connect_live) mode = "CONNECT";
 			else if(dia->focus_mode) mode = "FOCUS";
 
 			b32 show_msg = app->message[0] && (time_now_ns() - app->message_ns < (u64)(ui_theme.message_seconds * 1e9));
@@ -5814,10 +5814,12 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 					f32 dy = (sym == XKB_KEY_Up)   ? -1.0f : (sym == XKB_KEY_Down)  ? 1.0f : 0.0f;
 					if(!app_nudge_selection(app, dx * step, dy * step)) { view->cam_target_x += dx * pan; view->cam_target_y += dy * pan; }
 				} break;
-				case XKB_KEY_h: view->cam_target_x -= pan; break;
-				case XKB_KEY_l: view->cam_target_x += pan; break;
-				case XKB_KEY_k: view->cam_target_y -= pan; break;
-				case XKB_KEY_j: view->cam_target_y += pan; break;
+				// NOTE: held hjkl pan smoothly every frame (canvas_key_motion). a count (5l) still jumps,
+				// and so does a platform that only reports key events
+				case XKB_KEY_h: if(!input->held_known || app->count) view->cam_target_x -= pan; break;
+				case XKB_KEY_l: if(!input->held_known || app->count) view->cam_target_x += pan; break;
+				case XKB_KEY_k: if(!input->held_known || app->count) view->cam_target_y -= pan; break;
+				case XKB_KEY_j: if(!input->held_known || app->count) view->cam_target_y += pan; break;
 				case XKB_KEY_H: app_nudge_selection(app, -nud, 0); break;
 				case XKB_KEY_L: {
 					if(shift && app->count && app_nudge_selection(app, nud, 0)) {

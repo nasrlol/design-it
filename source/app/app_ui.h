@@ -89,6 +89,8 @@ struct View {
 	b32        cam_fit_pending;
 	f32        drawn_x, drawn_y, drawn_zoom; // the camera the canvas was last drawn with: did it move
 	u64        ease_ns;  // the camera ease's last step (0 = not easing): its own clock, not the idle gap
+	f32        key_vx, key_vy; // hjkl panning velocity, screen px/s
+	u64        key_ns;   // its last step (0 = at rest)
 
 	//- table column layout
 	u8         column_order[UI_MAX_COLUMNS];
@@ -560,6 +562,7 @@ struct App {
 	f32 frame_ms;
 	f32 fps;
 	b32 animating;
+	b32 connect_live; // a connection drag is really under way (a right press on a node becomes one only once it moves)
 	//- canvas scrolling: the touchpad gesture's canvas, its speed, and the glide after it (views + 1, 0 = none)
 	s32 scroll_capture;
 	u64 scroll_capture_ns; // the last scroll it took: a capture left behind (the view went away) times out

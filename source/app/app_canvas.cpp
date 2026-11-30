@@ -702,7 +702,7 @@ internal void draw_canvas_point(App *app, s32 node_index, Rect nr, b32 sel, b32 
 	if(app->exporting) return;
 	DrawList *d  = &app->draw;
 	f32       cx = (nr.x0 + nr.x1) * 0.5f, cy = (nr.y0 + nr.y1) * 0.5f;
-	b32       on = sel || hov || app->canvas_drag == CANVAS_DRAG_CONNECT;
+	b32       on = sel || hov || app->connect_live;
 	draw_circle(d, cx, cy, on ? 4.5f : 3.0f, on ? COLOR_ACCENT : color_alpha(COLOR_TEXT_FAINT, 0.7f));
 	if(sel) draw_ring(d, cx, cy, 7.0f, 1.2f, COLOR_ACCENT);
 }
@@ -959,7 +959,7 @@ internal void draw_node_handles(App *app, Rect nr, s32 node_index, b32 sel, f32 
 {
 	DrawList *d = &app->draw;
 	b32 show_ports = !app->exporting && ((ui_theme.port_visibility == PORT_VIS_ALWAYS) ||
-	                 (ui_theme.port_visibility == PORT_VIS_HOVER && (app->canvas_hover_node == node_index || sel || app->canvas_near_node == node_index || app->canvas_drag == CANVAS_DRAG_CONNECT)));
+	                 (ui_theme.port_visibility == PORT_VIS_HOVER && (app->canvas_hover_node == node_index || sel || app->canvas_near_node == node_index || app->connect_live)));
 	if(show_ports && z >= 0.40f && alpha_scale > 0.5f) {
 		f32 pr = 3.5f;
 		Vec2f ports[4] = {
@@ -1504,6 +1504,36 @@ internal void canvas_pan_px(View *view, f32 px, f32 py)
 	view->cam_y        += dy;
 }
 
+// NOTE: hjkl pan while held, like movement in a game: the keys' state is read every frame and steers a
+// velocity, integrated with the frame time, instead of stepping on each auto-repeat (a 600 ms pause,
+// then 25 jumps a second). it reaches full speed in a few frames and glides to a stop on release
+#define CANVAS_KEY_SPEED 900.0f // screen px/s: the same feel at any zoom
+#define CANVAS_KEY_RAMP  0.06f  // s: time constant toward full speed
+#define CANVAS_KEY_STOP  0.09f  // s: and back to rest (the glide covers speed * this)
+
+internal void canvas_key_motion(App *app, PlatformInput *input, View *view, b32 focused)
+{
+	f32 dx = 0.0f, dy = 0.0f;
+	b32 keys = focused && input->held_known && app->overlay == UI_OVERLAY_NONE && !app->card_focused && !app->pending &&
+	           !(input->mods & (PLATFORM_MOD_CTRL | PLATFORM_MOD_ALT));
+	if(keys) {
+		dx = (f32)platform_key_is_held(input, XKB_KEY_l) - (f32)platform_key_is_held(input, XKB_KEY_h);
+		dy = (f32)platform_key_is_held(input, XKB_KEY_j) - (f32)platform_key_is_held(input, XKB_KEY_k);
+		if(dx != 0.0f && dy != 0.0f) { dx *= 0.70710678f; dy *= 0.70710678f; } // diagonals aren't faster
+	}
+	b32 steering = dx != 0.0f || dy != 0.0f;
+	if(!steering && view->key_vx == 0.0f && view->key_vy == 0.0f) { view->key_ns = 0; return; }
+	u64 now = time_now_ns();
+	f32 dt  = view->key_ns ? Clamp((f32)((f64)(now - view->key_ns) / 1e9), 0.0f, 0.05f) : (1.0f / 60.0f);
+	view->key_ns = now;
+	f32 a = 1.0f - expf(-dt / (steering ? CANVAS_KEY_RAMP : CANVAS_KEY_STOP));
+	view->key_vx += (dx * CANVAS_KEY_SPEED - view->key_vx) * a;
+	view->key_vy += (dy * CANVAS_KEY_SPEED - view->key_vy) * a;
+	if(!steering && fabsf(view->key_vx) < 4.0f && fabsf(view->key_vy) < 4.0f) { view->key_vx = view->key_vy = 0.0f; view->key_ns = 0; return; }
+	canvas_pan_px(view, view->key_vx * dt, view->key_vy * dt);
+	app->animating = true;
+}
+
 // NOTE: like most diagram tools: the wheel / two finger swipe scrolls (vertical moves vertically,
 // sideways or shift+wheel horizontally), ctrl+wheel and a pinch zoom at the cursor. `wheel zooms`
 // brings back zoom on the plain wheel (then ctrl+wheel scrolls). takes = this canvas gets the scroll
@@ -1629,6 +1659,10 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	FontSystem *fonts = &app->fonts;
 	b32         modal = (app->overlay != UI_OVERLAY_NONE);
 	s32         vi    = (s32)(view - app->layout.views);
+	{
+		f32 px = input->mouse_x - app->canvas_press_x, py = input->mouse_y - app->canvas_press_y;
+		app->connect_live = app->canvas_drag == CANVAS_DRAG_CONNECT && (!app->canvas_connect_right || fabsf(px) > 3.0f || fabsf(py) > 3.0f);
+	}
 
 	if(!view->cam_init || view->cam_fit_pending) {
 		canvas_fit_view(app, view, false);
@@ -1636,6 +1670,8 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	if(app->pan_to_active && app->active_node >= 0) {
 		canvas_pan_to_node(app, view, app->active_node);
 	}
+
+	canvas_key_motion(app, input, view, focused);
 
 	// NOTE: the camera. what follows the input directly (touchpad, drags, pinch, glide) moves the camera
 	// and its target together. keys, wheel notches, fit and jump to a node only move the target: the
@@ -1838,10 +1874,10 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				app->line_start_y    = mworld.y;
 			}
 		} else if(ButtonPressed(input->mouse[1]) && hit_node >= 0) {
+			// NOTE: a right press on a node is a click (its menu, on release) until it moves: only then
+			// does it become a connection drag. nothing is selected or drawn for it before that
 			app->canvas_connect_right = true;
 			app->layout.focused   = panel;
-			app->active_node      = hit_node;
-			app->active_edge      = -1;
 			app->canvas_drag      = CANVAS_DRAG_CONNECT;
 			app->canvas_drag_view = vi;
 			app->canvas_drag_node = hit_node;
@@ -2281,7 +2317,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 
 			case CANVAS_DRAG_CONNECT: {
 				b32 held = input->mouse[0].ended_down || input->mouse[1].ended_down;
-				app->canvas_cursor = PLATFORM_CURSOR_CROSSHAIR;
+				if(app->connect_live) app->canvas_cursor = PLATFORM_CURSOR_CROSSHAIR;
 				if(!held) {
 					s32 target = diagram_hit_test_node(dia, mworld.x, mworld.y);
 					// NOTE: a click on a port without dragging is not a request for a self loop
@@ -2451,7 +2487,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	}
 
 	// Rubber-band edge while dragging a connection
-	if(app->canvas_drag == CANVAS_DRAG_CONNECT && app->canvas_drag_view == vi && app->canvas_drag_node >= 0 && dia->nodes[app->canvas_drag_node].alive) {
+	if(app->connect_live && app->canvas_drag_view == vi && app->canvas_drag_node >= 0 && dia->nodes[app->canvas_drag_node].alive) {
 		DiagramNode *sn = &dia->nodes[app->canvas_drag_node];
 		Vec2f from = canvas_w2s(view, rect, sn->x + sn->w * 0.5f, sn->y + sn->h * 0.5f);
 		Vec2f to   = {input->mouse_x, input->mouse_y};
