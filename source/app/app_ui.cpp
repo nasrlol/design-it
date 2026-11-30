@@ -1700,6 +1700,7 @@ internal void edit_cancel(App *app)
 	if(fresh >= (s32)dia->node_count || !dia->nodes[fresh].alive) return;
 	if(diagram_undo(dia)) dia->redo_count = 0;
 	else diagram_delete_node(dia, fresh);
+	app_fix_selection(app);
 	if(app->active_node == fresh) app->active_node = -1;
 	app->overlay = UI_OVERLAY_NONE;
 	app_message(app, "cancelled");
@@ -2061,6 +2062,7 @@ internal u32 insp_spread(App *app, u32 field)
 
 internal void view_adjust(App *app, View *view, Row *row, s32 dir)
 {
+	app->activating_card = (view == &app->card_view);
 	view_adjust_one(app, view, row, dir);
 	if(row->kind == ROW_INSP_FIELD) insp_spread(app, row->a);
 }
@@ -2126,6 +2128,7 @@ internal void menu_show(App *app)
 	if(m->cursor < 0) for(u32 i = 0; i < m->count; ++i) if(m->items[i].action != MENU_NONE) { m->cursor = (s32)i; break; }
 	app->overlay        = UI_OVERLAY_MENU;
 	app->overlay_opened = true;
+	m->from_card        = app->activating_card;
 }
 
 // NOTE: the right click menu on the canvas: what you can do with the thing under the mouse
@@ -2461,6 +2464,7 @@ internal const char *n_doc_label(u32 doc_len) { return doc_len ? "Edit documenta
 
 internal void view_activate(App *app, View *view, Row *row)
 {
+	app->activating_card = (view == &app->card_view);
 	Diagram *dia = app->diagram;
 	switch(row->kind) {
 		case ROW_NODE: {
@@ -2734,7 +2738,7 @@ internal b32 card_place(App *app, PlatformInput *input, s32 view_index, View *vi
 	// NOTE: one window at a time: a right click selects and opens its menu, a double click selects
 	// and opens the rename box, a doc marker selects and opens the doc editor. the card waits until
 	// that closes, it only stays up for its own inline edit
-	b32 other    = app->overlay != UI_OVERLAY_NONE && !(app->overlay == UI_OVERLAY_EDIT && app->edit_inline);
+	b32 other    = app->overlay != UI_OVERLAY_NONE && !(app->overlay == UI_OVERLAY_EDIT && app->edit_inline) && !(app->overlay == UI_OVERLAY_MENU && app->menu.from_card);
 	b32 show     = ui_theme.floating_inspector && target && app->card_dismissed != target && !dragging && !other &&
 	               rect_w(rect) >= 360.0f && rect_h(rect) >= 200.0f;
 
@@ -5512,16 +5516,28 @@ internal void app_new_diagram(App *app)
 	app_message(app, "new diagram  (:save name.dit.txt to keep it)");
 }
 
+// NOTE: undo / redo swap the whole diagram: what was active may not exist in the restored one
+internal void app_fix_selection(App *app)
+{
+	Diagram *dia = app->diagram;
+	if(app->active_node >= (s32)dia->node_count || (app->active_node >= 0 && !dia->nodes[app->active_node].alive)) app->active_node = -1;
+	if(app->active_edge >= (s32)dia->edge_count || (app->active_edge >= 0 && !dia->edges[app->active_edge].alive)) app->active_edge = -1;
+	if(app->active_node < -1) app->active_node = -1;
+	if(app->active_edge < -1) app->active_edge = -1;
+}
+
 internal void app_undo(App *app)
 {
 	if(diagram_undo(app->diagram)) app_message(app, "undid: %s  (ctrl+r redoes)", app->diagram->undo_what);
 	else app_message(app, "nothing to undo");
+	app_fix_selection(app);
 }
 
 internal void app_redo(App *app)
 {
 	if(diagram_redo(app->diagram)) app_message(app, "redid: %s", app->diagram->undo_what);
 	else app_message(app, "nothing to redo");
+	app_fix_selection(app);
 }
 
 internal void app_select_all(App *app)
@@ -6000,6 +6016,8 @@ internal String8 app_font_file(App *app, u32 choice)
 internal void ui_frame(App *app, PlatformInput *input_raw)
 {
 	repo_job_poll(app);
+	app_fix_selection(app); // whatever removed nodes or edges since the last frame
+	app->activating_card = false;
 	app->animating     = false;
 	app->ticking       = false;
 	app->table_cursor  = PLATFORM_CURSOR_DEFAULT;

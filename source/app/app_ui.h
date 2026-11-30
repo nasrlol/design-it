@@ -309,6 +309,7 @@ struct Menu {
 	s32      cursor;
 	MenuItem items[MENU_MAX_ITEMS];
 	Rect     rect;    // last drawn
+	b32      from_card; // a pick list of the floating card's: the card stays up with it
 };
 
 typedef struct SearchResult SearchResult;
@@ -530,6 +531,7 @@ struct App {
 	// card_view is never in the layout, it only owns a cursor and a scroll.
 	View card_view;
 	Rect card_rect;      // this frame's screen rect, valid while card_visible
+	Rect canvas_rect;    // the focused canvas's screen rect, last frame (--input-test aims with it)
 	b32  card_visible;
 	b32  card_focused;   // keys go to the card: enter on the canvas, esc / tab leave
 	u32  card_target;    // node + 1, or (edge + 1) | CARD_EDGE_BIT. a change resets the cursor
@@ -565,6 +567,7 @@ struct App {
 	f32 frame_ms;
 	f32 fps;
 	b32 animating;
+	b32 activating_card; // the floating card's row is being activated / changed (its pick lists belong to it)
 	b32 connect_live; // a connection drag is really under way (a right press on a node becomes one only once it moves)
 	//- canvas scrolling: the touchpad gesture's canvas, its speed, and the glide after it (views + 1, 0 = none)
 	s32 scroll_capture;

@@ -104,6 +104,7 @@ internal void linux_window_size(PlatformWindow *window, u32 *width, u32 *height,
 
 internal b32 linux_window_take_resized(PlatformWindow *window)
 {
+	if(!window) return false; // headless (--bench-zoom, --input-test): no window to talk to
 	if(LinuxIsWayland(window)) return wayland_window_take_resized(window);
 	b32 resized         = window->x11.resized;
 	window->x11.resized = false;
@@ -118,18 +119,21 @@ internal void linux_window_close(PlatformWindow *window)
 
 internal void linux_window_begin_move(PlatformWindow *window)
 {
+	if(!window) return; // headless (--bench-zoom, --input-test): no window to talk to
 	if(LinuxIsWayland(window)) wayland_window_begin_move(window);
 	else x11_window_begin_move(window);
 }
 
 internal void linux_window_toggle_maximized(PlatformWindow *window)
 {
+	if(!window) return; // headless (--bench-zoom, --input-test): no window to talk to
 	if(LinuxIsWayland(window)) wayland_window_toggle_maximized(window);
 	else x11_window_toggle_maximized(window);
 }
 
 internal void linux_window_request_frame(PlatformWindow *window)
 {
+	if(!window) return; // headless (--bench-zoom, --input-test): no window to talk to
 	if(LinuxIsWayland(window)) {
 		wayland_window_request_frame(window);
 	} else {
@@ -141,33 +145,39 @@ internal void linux_window_request_frame(PlatformWindow *window)
 
 internal void linux_window_cancel_frame(PlatformWindow *window)
 {
+	if(!window) return; // headless (--bench-zoom, --input-test): no window to talk to
 	if(LinuxIsWayland(window)) wayland_window_cancel_frame(window);
 }
 
 internal b32 linux_window_frame_ready(PlatformWindow *window)
 {
+	if(!window) return false; // headless (--bench-zoom, --input-test): no window to talk to
 	return LinuxIsWayland(window) ? wayland_window_frame_ready(window) : true;
 }
 
 internal void linux_window_set_cursor(PlatformWindow *window, PlatformCursor cursor)
 {
+	if(!window) return; // headless (--bench-zoom, --input-test): no window to talk to
 	if(LinuxIsWayland(window)) wayland_window_set_cursor(window, cursor);
 	else x11_window_set_cursor(window, cursor);
 }
 
 internal void linux_window_set_title(PlatformWindow *window, const char *title)
 {
+	if(!window) return; // headless (--bench-zoom, --input-test): no window to talk to
 	if(LinuxIsWayland(window)) wayland_window_set_title(window, title);
 	else x11_window_set_title(window, title);
 }
 
 internal u64 linux_window_last_frame_done(PlatformWindow *window)
 {
+	if(!window) return 0; // headless (--bench-zoom, --input-test): no window to talk to
 	return LinuxIsWayland(window) ? window->wayland.last_frame_done_ns : window->x11.last_frame_done_ns;
 }
 
 internal u64 linux_window_frame_requested(PlatformWindow *window)
 {
+	if(!window) return 0; // headless (--bench-zoom, --input-test): no window to talk to
 	return LinuxIsWayland(window) ? window->wayland.frame_requested_ns : window->x11.frame_requested_ns;
 }
 
@@ -178,11 +188,13 @@ internal b32 linux_window_is_layer(PlatformWindow *window)
 
 internal b32 linux_window_suspended(PlatformWindow *window)
 {
+	if(!window) return false; // headless (--bench-zoom, --input-test): no window to talk to
 	return LinuxIsWayland(window) ? window->wayland.suspended : window->x11.suspended;
 }
 
 internal f32 linux_window_ui_scale(PlatformWindow *window)
 {
+	if(!window) return 1.0f; // headless (--bench-zoom, --input-test): no window to talk to
 	// NOTE: wayland hands us an integer buffer scale (no fractional-scale-v1 yet)
 	if(LinuxIsWayland(window)) return 1.0f;
 	return window->x11.dpi / (96.0f * (f32)window->x11.scale);
@@ -205,11 +217,13 @@ internal VulkanSurfaceSource linux_window_surface_source(PlatformWindow *window)
 
 internal void linux_clipboard_set(PlatformWindow *window, const char *data, u64 size)
 {
+	if(!window) return; // headless (--bench-zoom, --input-test): no window to talk to
 	if(LinuxIsWayland(window)) wayland_clipboard_set(window, data, size);
 	else x11_clipboard_set(window, data, size);
 }
 
 internal String8 linux_clipboard_get(PlatformWindow *window, Arena *arena)
 {
+	if(!window) return str8_zero(); // headless (--bench-zoom, --input-test): no window to talk to
 	return LinuxIsWayland(window) ? wayland_clipboard_get(window, arena) : x11_clipboard_get(window, arena);
 }

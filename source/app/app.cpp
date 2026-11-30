@@ -49,6 +49,8 @@ internal void app_parse_args(AppArgs *args, int argc, char **argv)
 			args->bench_zoom = true;
 		} else if(arg_value(arg, "--links-report", &value)) {
 			args->links_report = true;
+		} else if(arg_value(arg, "--input-test", &value)) {
+			args->input_test = true;
 		} else if(arg_value(arg, "--screenshot", &value) && value) {
 			snprintf(args->screenshot, sizeof(args->screenshot), "%s", value);
 		} else if(arg_value(arg, "--open", &value) && value) {
@@ -750,6 +752,297 @@ internal int app_links_report(App *app)
 	return 0;
 }
 
+//- input test
+// NOTE: --input-test [file]: no window. synthesized mouse and key input goes through the real ui frame
+// by frame. scripted scenarios check what one gesture should do (a right click opens a menu, esc
+// closes it and nothing else appears, ...), then a seeded random fuzz checks invariants after every
+// frame: one window at a time, valid selection, a sane camera, no crash. exits 1 on any failure
+
+typedef struct InputTest InputTest;
+struct InputTest {
+	App          *app;
+	PlatformInput in;
+	View         *view;
+	u32           frames;
+	u32           failures;
+	u32           checks;
+	char          log[32][96]; // the last steps, printed with a failure
+	u32           log_count;
+	const char   *scenario;
+};
+
+internal void it_log(InputTest *t, const char *fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(t->log[t->log_count % 32], sizeof(t->log[0]), fmt, args);
+	va_end(args);
+	++t->log_count;
+}
+
+// NOTE: the card may stay with its own inline edit and its own pick lists. the frame a window opens
+// in, the card was already drawn: it goes the next frame, so that frame isn't counted
+internal b32 it_one_window_ok(App *app)
+{
+	b32 other = app->overlay != UI_OVERLAY_NONE && !(app->overlay == UI_OVERLAY_EDIT && app->edit_inline) && !(app->overlay == UI_OVERLAY_MENU && app->menu.from_card);
+	return !(other && app->card_visible && !app->overlay_opened);
+}
+
+internal void it_fail(InputTest *t, const char *what)
+{
+	++t->failures;
+	printf("  FAIL [%s] %s (frame %u; overlay %d, edit kind %d inline %d, card %d target %u, node %d edge %d)\n", t->scenario, what, t->frames,
+	       (int)t->app->overlay, (int)t->app->edit_kind, (int)t->app->edit_inline, (int)t->app->card_visible, t->app->card_target, t->app->active_node, t->app->active_edge);
+	u32 first = t->log_count > 12 ? t->log_count - 12 : 0;
+	for(u32 i = first; i < t->log_count; ++i) printf("      %s\n", t->log[i % 32]);
+}
+
+// NOTE: what must hold after every frame, whatever the input was
+internal void it_invariants(InputTest *t)
+{
+	App     *app = t->app;
+	Diagram *dia = app->diagram;
+	if(!it_one_window_ok(app)) it_fail(t, "two windows at once: an overlay is open and the floating card shows");
+	if(app->active_node < -1 || app->active_node >= (s32)dia->node_count || (app->active_node >= 0 && !dia->nodes[app->active_node].alive)) it_fail(t, "active node out of range or dead");
+	if(app->active_edge < -1 || app->active_edge >= (s32)dia->edge_count || (app->active_edge >= 0 && !dia->edges[app->active_edge].alive)) it_fail(t, "active edge out of range or dead");
+	View *v = t->view;
+	if(!(isfinite(v->cam_x) && isfinite(v->cam_y) && isfinite(v->cam_zoom)) || v->cam_zoom < 0.05f || v->cam_zoom > 5.0f) it_fail(t, "camera went bad");
+	if(app->overlay == UI_OVERLAY_MENU && app->menu.count == 0) it_fail(t, "an empty menu is open");
+	if(app->input_cursor > app->input_size) it_fail(t, "text cursor past the end of the text");
+}
+
+internal void it_frame(InputTest *t)
+{
+	App *app = t->app;
+	t->in.changed = true;
+	{ DrawInstance *mapped = vk_frame_begin(&app->renderer); app->draw.instances = mapped ? mapped : app->draw.own; }
+	ui_frame(app, &t->in);
+	vk_render(&app->renderer, &app->draw, &app->fonts, app->settings.colors[UI_COLOR_BG]);
+	++t->frames;
+	// per frame input resets, like a platform's pump
+	for(u32 b = 0; b < ArrayCount(t->in.mouse); ++b) t->in.mouse[b].half_transition_count = 0;
+	t->in.key_count = 0; t->in.text_size = 0;
+	t->in.scroll_x = t->in.scroll_y = t->in.scroll_px_x = t->in.scroll_px_y = t->in.pinch = 0.0f;
+	t->in.scroll_end = false;
+	it_invariants(t);
+}
+
+internal void it_move(InputTest *t, f32 x, f32 y) { t->in.mouse_x = x; t->in.mouse_y = y; t->in.mouse_in_window = true; it_frame(t); }
+internal void it_button(InputTest *t, u32 b, b32 down)
+{
+	if(t->in.mouse[b].ended_down != down) { t->in.mouse[b].ended_down = down; t->in.mouse[b].half_transition_count = 1; }
+	it_log(t, "%s %s at %.0f,%.0f", b == 0 ? "left" : (b == 1 ? "right" : "middle"), down ? "down" : "up", t->in.mouse_x, t->in.mouse_y);
+	it_frame(t);
+}
+internal void it_click(InputTest *t, u32 b, f32 x, f32 y)
+{
+	t->app->last_click_ns = 0; // a scripted click is never the second half of a double click
+	it_move(t, x, y);
+	it_button(t, b, true);
+	it_button(t, b, false);
+	it_frame(t);
+}
+internal void it_key(InputTest *t, u32 sym, u32 mods)
+{
+	t->in.keys[0] = PlatformKeyEvent{sym, mods, false};
+	t->in.key_count = 1;
+	it_log(t, "key 0x%x%s", sym, mods ? " +mods" : "");
+	it_frame(t);
+	it_frame(t);
+}
+internal void it_expect(InputTest *t, b32 ok, const char *what)
+{
+	++t->checks;
+	if(!ok) it_fail(t, what);
+}
+
+// NOTE: the canvas camera on a world point at zoom 1, its screen position is the canvas center
+internal Vec2f it_look_at(InputTest *t, f32 wx, f32 wy)
+{
+	View *v = t->view;
+	v->cam_x = v->cam_target_x = wx;
+	v->cam_y = v->cam_target_y = wy;
+	v->cam_zoom = v->cam_target_zoom = 1.0f;
+	v->cam_fit_pending = false;
+	it_frame(t); it_frame(t);
+	Rect r = t->app->canvas_rect;
+	return Vec2f{(r.x0 + r.x1) * 0.5f, (r.y0 + r.y1) * 0.5f};
+}
+
+internal void it_reset(InputTest *t, const char *name)
+{
+	App *app = t->app;
+	t->scenario = name;
+	t->log_count = 0;
+	for(u32 i = 0; i < 3 && app->overlay != UI_OVERLAY_NONE; ++i) it_key(t, XKB_KEY_Escape, 0);
+	diagram_clear_selection(app->diagram);
+	app->active_node = app->active_edge = -1;
+	app->card_dismissed = 0;
+	app->layout.focused = -1;
+	for(s32 p = 0; p < UI_MAX_PANELS; ++p) if(panel_active_view(&app->layout, p) == (s32)(t->view - app->layout.views)) app->layout.focused = p;
+	it_frame(t);
+}
+
+internal s32 it_pick_node(Diagram *dia)
+{
+	// a plain box: not a module (its inside is empty canvas), a point, a note or a drawing
+	for(u32 i = 0; i < dia->node_count; ++i) {
+		DiagramNode *n = &dia->nodes[i];
+		if(n->alive && n->kind != NODE_MODULE && n->kind != NODE_POINT && n->kind != NODE_NOTE && !node_kind_is_drawing(n->kind) && !n->collapsed && n->w > 120 && n->h > 60) return (s32)i;
+	}
+	return -1;
+}
+
+internal int app_input_test(App *app, Arena *arena)
+{
+	if(!font_init(arena, &app->fonts)) { printf("font init failed\n"); return 1; }
+	draw_init(arena, &app->draw);
+	app->width = 1600; app->height = 1000; app->scale = 1; app->ui_scale = 1.0f;
+	VulkanSurfaceSource none = {VK_SURFACE_SOURCE_NONE, NULL, NULL};
+	if(!vk_init(&app->renderer, none, 1600, 1000)) { printf("offscreen vulkan unavailable: %s\n", vk_loader_error); return 1; }
+	InputTest t = {};
+	t.app = app;
+	for(u32 i = 0; i < UI_MAX_VIEWS && !t.view; ++i) if(app->layout.views[i].kind == VIEW_CANVAS) t.view = &app->layout.views[i];
+	if(!t.view) { printf("no canvas view\n"); return 1; }
+	Diagram *dia = app->diagram;
+	t.scenario = "startup";
+	for(u32 i = 0; i < 6; ++i) it_frame(&t);
+	printf("design-it --input-test: %s, %u nodes, %u edges\n", dia->file_path[0] ? dia->file_path : "(no file)", dia->node_count, dia->edge_count);
+
+	s32 node = it_pick_node(dia);
+	if(node < 0) { printf("no plain box in the diagram to test with\n"); return 1; }
+	DiagramNode *n = &dia->nodes[node];
+	f32 ncx = n->x + n->w * 0.5f, ncy = n->y + Min(n->h * 0.5f, n->header_h + 20.0f);
+	s32 edge = -1;
+	EdgePath ep = {};
+	for(u32 e = 0; e < dia->edge_count && edge < 0; ++e) if(dia->edges[e].alive && diagram_edge_route(dia, (s32)e, &ep) && ep.point_count >= 2) edge = (s32)e;
+	Rect bounds = diagram_bounds(dia);
+
+	//- right click on a box: its menu, and nothing else
+	it_reset(&t, "right click box, esc");
+	Vec2f p = it_look_at(&t, ncx, ncy);
+	it_move(&t, p.x, p.y);
+	it_button(&t, 1, true);
+	it_expect(&t, !t.app->card_visible || t.app->card_target != (u32)node + 1, "card appears for the box while the right button is held");
+	it_expect(&t, !t.app->connect_live, "connect mode while the right button is held without moving");
+	it_button(&t, 1, false); it_frame(&t);
+	it_expect(&t, app->overlay == UI_OVERLAY_MENU, "right click on a box opens a menu");
+	it_expect(&t, app->active_node == node, "right click selects the box");
+	it_key(&t, XKB_KEY_Escape, 0); it_frame(&t);
+	it_expect(&t, app->overlay == UI_OVERLAY_NONE, "esc closes the menu");
+	it_expect(&t, !app->card_visible, "esc after a right click shows another window (the card)");
+
+	//- the same, when the box's card was already up: it comes back
+	it_reset(&t, "left click box, right click it, esc");
+	p = it_look_at(&t, ncx, ncy);
+	it_click(&t, 0, p.x, p.y);
+	b32 card_before = app->card_visible;
+	it_expect(&t, app->overlay == UI_OVERLAY_NONE && app->active_node == node, "left click selects the box, no overlay");
+	it_click(&t, 1, p.x, p.y);
+	it_expect(&t, app->overlay == UI_OVERLAY_MENU, "right click opens the menu");
+	it_expect(&t, !app->card_visible, "the card hides while the menu is open");
+	it_key(&t, XKB_KEY_Escape, 0); it_frame(&t);
+	it_expect(&t, app->overlay == UI_OVERLAY_NONE, "esc closes the menu");
+	it_expect(&t, app->card_visible == card_before, "the card that was up before comes back (and only that)");
+
+	//- right click on empty canvas
+	it_reset(&t, "right click empty canvas, esc");
+	p = it_look_at(&t, bounds.x1 + 600.0f, bounds.y1 + 600.0f);
+	it_click(&t, 1, p.x, p.y);
+	it_expect(&t, app->overlay == UI_OVERLAY_MENU, "right click on empty canvas opens the canvas menu");
+	it_expect(&t, app->active_node < 0 && app->active_edge < 0, "right click on empty canvas selects nothing");
+	it_key(&t, XKB_KEY_Escape, 0); it_frame(&t);
+	it_expect(&t, app->overlay == UI_OVERLAY_NONE && !app->card_visible, "esc: nothing left open");
+
+	//- right click on a line
+	if(edge >= 0) {
+		it_reset(&t, "right click line, esc");
+		u32   k  = ep.point_count / 2;
+		Vec2f a  = ep.points[k - 1], b = ep.points[k];
+		p = it_look_at(&t, (a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+		it_click(&t, 1, p.x, p.y);
+		b32 on_line = app->active_edge == edge;
+		it_expect(&t, app->overlay == UI_OVERLAY_MENU, "right click on a line opens a menu");
+		it_key(&t, XKB_KEY_Escape, 0); it_frame(&t);
+		it_expect(&t, app->overlay == UI_OVERLAY_NONE, "esc closes it");
+		it_expect(&t, !app->card_visible, "esc after right clicking a line shows the card");
+		if(!on_line) printf("  note: the line's midpoint hit something else (a label or a box), checked anyway\n");
+	}
+
+	//- a click outside an open menu closes it and does nothing else
+	it_reset(&t, "menu open, left click elsewhere");
+	p = it_look_at(&t, ncx, ncy);
+	it_click(&t, 1, p.x, p.y);
+	it_click(&t, 0, p.x - 300.0f, p.y + 250.0f);
+	it_expect(&t, app->overlay == UI_OVERLAY_NONE, "a click outside closes the menu");
+	it_expect(&t, !app->card_visible, "the click that closed the menu also brought up the card");
+
+	//- right drag from a box: a connection, no menu
+	it_reset(&t, "right drag from a box");
+	p = it_look_at(&t, ncx, ncy);
+	it_move(&t, p.x, p.y);
+	it_button(&t, 1, true);
+	for(u32 i = 1; i <= 6; ++i) it_move(&t, p.x + 25.0f * (f32)i, p.y);
+	it_expect(&t, app->connect_live, "dragging with the right button from a box starts a connection");
+	it_move(&t, p.x + 1200.0f, p.y + 300.0f);
+	it_button(&t, 1, false); it_frame(&t);
+	it_expect(&t, app->overlay != UI_OVERLAY_MENU, "a right drag opens the menu on release");
+	it_expect(&t, !app->connect_live, "connect mode stays on after the release");
+	for(u32 i = 0; i < 3 && app->overlay != UI_OVERLAY_NONE; ++i) it_key(&t, XKB_KEY_Escape, 0);
+
+	//- esc twice, enter on nothing, search open and closed
+	it_reset(&t, "keys with nothing open");
+	it_key(&t, XKB_KEY_Escape, 0); it_key(&t, XKB_KEY_Escape, 0);
+	it_expect(&t, app->overlay == UI_OVERLAY_NONE, "esc with nothing open opens something");
+	it_key(&t, XKB_KEY_slash, 0);
+	it_expect(&t, app->overlay == UI_OVERLAY_SEARCH, "/ opens search");
+	it_key(&t, XKB_KEY_Escape, 0);
+	it_expect(&t, app->overlay == UI_OVERLAY_NONE && !app->card_visible, "esc closes search, nothing else");
+
+	u32 scripted_failures = t.failures;
+	printf("scripted: %u checks, %u failed\n", t.checks, scripted_failures);
+
+	//- fuzz: random gestures, invariants every frame
+	t.scenario = "fuzz";
+	u64 seed = 0x9E3779B97F4A7C15ull;
+	const char *env_seed = getenv("DESIGN_IT_FUZZ_SEED");
+	if(env_seed) seed = strtoull(env_seed, NULL, 0);
+	u64 start_seed = seed;
+	const char *env_steps = getenv("DESIGN_IT_FUZZ_STEPS");
+	u32 steps = env_steps ? (u32)atoi(env_steps) : 3000;
+	Rect cr = app->canvas_rect;
+	// no q (quit), no ctrl (save writes the file), no text: keys that move, select, open and close
+	const u32 keys[] = {XKB_KEY_Escape, XKB_KEY_Escape, XKB_KEY_Return, XKB_KEY_h, XKB_KEY_j, XKB_KEY_k, XKB_KEY_l, XKB_KEY_Up,
+	                    XKB_KEY_Down, XKB_KEY_Tab, XKB_KEY_space, XKB_KEY_slash, XKB_KEY_u, XKB_KEY_i, XKB_KEY_Delete, XKB_KEY_f};
+	u32 before = t.failures;
+	for(u32 s = 0; s < steps && t.failures - before < 8; ++s) {
+		seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+		u32 r = (u32)(seed >> 11);
+		f32 x = (f32)(r % 1600u), y = (f32)((r >> 11) % 1000u);
+		if(r % 5u < 3u) { x = cr.x0 + (f32)(r % (u32)Max(rect_w(cr), 1.0f)); y = cr.y0 + (f32)((r >> 9) % (u32)Max(rect_h(cr), 1.0f)); }
+		switch((r >> 20) % 9u) {
+			case 0: case 1: it_log(&t, "move %.0f,%.0f", x, y); it_move(&t, x, y); break;
+			case 2: it_click(&t, 0, x, y); break;
+			case 3: it_click(&t, 1, x, y); break;
+			case 4: { // a drag with some button
+				u32 b = (r >> 3) % 3u;
+				it_move(&t, x, y); it_button(&t, b, true);
+				for(u32 i = 0; i < 4; ++i) it_move(&t, x + (f32)((r >> (i * 4)) % 60u) - 30.0f, y + (f32)((r >> (i * 5)) % 60u) - 30.0f);
+				it_button(&t, b, false);
+			} break;
+			case 5: case 6: it_key(&t, keys[(r >> 6) % ArrayCount(keys)], 0); break;
+			case 7: t.in.scroll_y = (f32)((int)((r >> 4) % 5u) - 2); it_log(&t, "wheel %.0f", t.in.scroll_y); it_frame(&t); break;
+			case 8: t.in.scroll_px_x = (f32)((int)((r >> 4) % 41u) - 20); t.in.scroll_px_y = (f32)((int)((r >> 9) % 41u) - 20);
+			        t.in.scroll_end = ((r >> 15) & 3u) == 0; it_log(&t, "swipe %.0f,%.0f%s", t.in.scroll_px_x, t.in.scroll_px_y, t.in.scroll_end ? " end" : ""); it_frame(&t); break;
+		}
+		// the camera wanders: back to the diagram now and then
+		if(s % 200u == 199u) { t.view->cam_fit_pending = true; it_frame(&t); }
+	}
+	printf("fuzz: %u steps, %u frames, %u failed  (DESIGN_IT_FUZZ_SEED=0x%llx)\n", steps, t.frames, t.failures - before, (unsigned long long)start_seed);
+	vk_shutdown(&app->renderer);
+	return t.failures ? 1 : 0;
+}
+
 //- host main loop
 
 internal int app_run(App *app)
@@ -839,6 +1132,7 @@ internal int app_run(App *app)
 
 	if(app->args.bench_zoom) return app_bench_zoom(app, arena);
 	if(app->args.links_report) return app_links_report(app);
+	if(app->args.input_test) return app_input_test(app, arena);
 
 	WindowParams params = {};
 	params.name         = (char *)"design-it";

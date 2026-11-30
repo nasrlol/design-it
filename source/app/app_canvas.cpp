@@ -1497,6 +1497,23 @@ internal void canvas_finish_pen(App *app, View *view)
 
 internal void menu_open_canvas(App *app, f32 x, f32 y, f32 wx, f32 wy, s32 node, s32 edge);
 
+// NOTE: a right click selects what it's on, for the menu. that must not bring up the floating card
+// once the menu closes (a second window from one click): the card starts out dismissed for a target
+// the right click changed to. one that already showed stays as it was; a left click brings it back
+internal void app_fix_selection(App *app);
+
+internal void card_quiet_for(App *app, u32 target)
+{
+	if(!target || app->card_target == target) return;
+	app->card_target      = target;
+	app->card_dismissed   = target;
+	app->card_focused     = false;
+	app->card_view.kind   = VIEW_INSPECTOR;
+	app->card_view.cursor = 0;
+	app->card_view.scroll = ScrollList{};
+	app->card_moved       = false;
+}
+
 internal void menu_begin(App *app, f32 x, f32 y);
 internal MenuItem *menu_add(App *app, const char *label, const char *key, u32 action, s32 value, const char *text);
 internal void menu_show(App *app);
@@ -1792,10 +1809,12 @@ internal void canvas_toolbar(App *app, PlatformInput *input, Rect canvas, b32 mo
 				case TB_UNDO:
 					if(diagram_undo(app->diagram)) app_message(app, "undo (%u left)", app->diagram->undo_count);
 					else app_message(app, "nothing to undo");
+					app_fix_selection(app);
 					break;
 				case TB_REDO:
 					if(diagram_redo(app->diagram)) app_message(app, "redo (%u left)", app->diagram->redo_count);
 					else app_message(app, "nothing to redo");
+					app_fix_selection(app);
 					break;
 				case TB_CMD:
 					app->overlay          = UI_OVERLAY_COMMAND;
@@ -1820,6 +1839,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	FontSystem *fonts = &app->fonts;
 	b32         modal = (app->overlay != UI_OVERLAY_NONE);
 	s32         vi    = (s32)(view - app->layout.views);
+	if(focused || app->canvas_rect.x1 <= app->canvas_rect.x0) app->canvas_rect = rect;
 	{
 		f32 px = input->mouse_x - app->canvas_press_x, py = input->mouse_y - app->canvas_press_y;
 		app->connect_live = app->canvas_drag == CANVAS_DRAG_CONNECT && (!app->canvas_connect_right || fabsf(px) > 3.0f || fabsf(py) > 3.0f);
@@ -2313,6 +2333,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 						if(e >= 0 && e < (s32)dia->edge_count && dia->edges[e].alive) {
 							if(!dia->edges[e].selected) { diagram_clear_selection(dia); dia->edges[e].selected = true; }
 							app->active_edge = e; app->active_node = -1;
+							card_quiet_for(app, ((u32)e + 1) | CARD_EDGE_BIT);
 						} else {
 							e = -1;
 						}
@@ -2532,6 +2553,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 						app->canvas_drag = CANVAS_DRAG_NONE;
 						if(!dia->nodes[target].selected) { diagram_clear_selection(dia); dia->nodes[target].selected = true; }
 						app->active_node = target; app->active_edge = -1;
+						card_quiet_for(app, (u32)target + 1);
 						menu_open_canvas(app, input->mouse_x, input->mouse_y, mworld.x, mworld.y, target, -1);
 						break;
 					}
