@@ -80,6 +80,7 @@ struct Settings {
 	u32 grid_size;       // world units (16..64)
 	b32 snap_to_grid;
 	b32 show_minimap;
+	b32 show_toolbar;
 	b32 show_edge_labels;
 	b32 show_shadows;
 	b32 smart_guides;

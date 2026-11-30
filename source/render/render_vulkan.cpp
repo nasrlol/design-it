@@ -150,10 +150,56 @@ internal b32 vk_create_swapchain(VulkanRenderer *renderer, u32 width, u32 height
 	return true;
 }
 
+// NOTE: headless: one device local image to render into and read back, in place of a swapchain
+internal void vk_destroy_offscreen(VulkanRenderer *renderer)
+{
+	if(renderer->views[0])  vkDestroyImageView(renderer->device, renderer->views[0], NULL);
+	if(renderer->images[0]) vkDestroyImage(renderer->device, renderer->images[0], NULL);
+	if(renderer->offscreen_memory) vkFreeMemory(renderer->device, renderer->offscreen_memory, NULL);
+	renderer->views[0] = VK_NULL_HANDLE;
+	renderer->images[0] = VK_NULL_HANDLE;
+	renderer->offscreen_memory = VK_NULL_HANDLE;
+}
+
+internal b32 vk_create_offscreen(VulkanRenderer *renderer, u32 width, u32 height)
+{
+	vk_destroy_offscreen(renderer);
+	VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	info.imageType     = VK_IMAGE_TYPE_2D;
+	info.format        = renderer->format;
+	info.extent        = {width, height, 1};
+	info.mipLevels     = 1;
+	info.arrayLayers   = 1;
+	info.samples       = VK_SAMPLE_COUNT_1_BIT;
+	info.tiling        = VK_IMAGE_TILING_OPTIMAL;
+	info.usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if(vkCreateImage(renderer->device, &info, NULL, &renderer->images[0]) != VK_SUCCESS) return false;
+	VkMemoryRequirements req;
+	vkGetImageMemoryRequirements(renderer->device, renderer->images[0], &req);
+	VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	alloc.allocationSize  = req.size;
+	alloc.memoryTypeIndex = vk_memory_type(renderer, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if(vkAllocateMemory(renderer->device, &alloc, NULL, &renderer->offscreen_memory) != VK_SUCCESS) return false;
+	vkBindImageMemory(renderer->device, renderer->images[0], renderer->offscreen_memory, 0);
+	VkImageViewCreateInfo view = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	view.image            = renderer->images[0];
+	view.viewType         = VK_IMAGE_VIEW_TYPE_2D;
+	view.format           = renderer->format;
+	view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	if(vkCreateImageView(renderer->device, &view, NULL, &renderer->views[0]) != VK_SUCCESS) return false;
+	renderer->extent      = {width, height};
+	renderer->image_count = 0; // nothing for vk_destroy_swapchain_views to destroy
+	renderer->can_capture = true;
+	return true;
+}
+
 internal void vk_resize(VulkanRenderer *renderer, u32 width, u32 height)
 {
 	vkDeviceWaitIdle(renderer->device);
-	vk_create_swapchain(renderer, width, height);
+	if(renderer->headless) vk_create_offscreen(renderer, width, height);
+	else vk_create_swapchain(renderer, width, height);
 }
 
 //- pipeline
@@ -491,8 +537,9 @@ internal b32 vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 w
 	u32                   available_count = ArrayCount(available);
 	if(vkEnumerateInstanceExtensionProperties(NULL, &available_count, available) < 0) available_count = 0;
 
-	const char *surface_extension = vk_surface_extension(source.kind);
-	if(!surface_extension || !vk_has_instance_extension(available, available_count, surface_extension)) {
+	renderer->headless = (source.kind == VK_SURFACE_SOURCE_NONE);
+	const char *surface_extension = renderer->headless ? NULL : vk_surface_extension(source.kind);
+	if(!renderer->headless && (!surface_extension || !vk_has_instance_extension(available, available_count, surface_extension))) {
 		snprintf(vk_loader_error, sizeof(vk_loader_error), "The Vulkan driver can't present to this kind of window (%s missing).",
 		         surface_extension ? surface_extension : "surface extension");
 		Log("%s", vk_loader_error);
@@ -501,8 +548,10 @@ internal b32 vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 w
 
 	const char *extensions[8];
 	u32         extension_count = 0;
-	extensions[extension_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
-	extensions[extension_count++] = surface_extension;
+	// NOTE: headless still asks for VK_KHR_surface (it needs no display, and the loader expects its
+	// functions); only the window system's own surface extension is left out
+	if(!renderer->headless || vk_has_instance_extension(available, available_count, VK_KHR_SURFACE_EXTENSION_NAME)) extensions[extension_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
+	if(!renderer->headless) extensions[extension_count++] = surface_extension;
 	const char *validation = "VK_LAYER_KHRONOS_validation";
 	b32         debug      = DEBUG && vk_has_layer(validation) && vk_has_instance_extension(available, available_count, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 	if(debug) extensions[extension_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
@@ -545,7 +594,7 @@ internal b32 vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 w
 	}
 
 	//- surface
-	VkResult surface_result = vk_create_surface(renderer, source);
+	VkResult surface_result = renderer->headless ? VK_SUCCESS : vk_create_surface(renderer, source);
 	if(surface_result != VK_SUCCESS) {
 		snprintf(vk_loader_error, sizeof(vk_loader_error), "Could not create a Vulkan surface for the window (%d).", surface_result);
 		Log("%s", vk_loader_error);
@@ -568,8 +617,8 @@ internal b32 vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 w
 		u32                     family_count = ArrayCount(families);
 		vkGetPhysicalDeviceQueueFamilyProperties(gpus[gpu], &family_count, families);
 		for(u32 family = 0; family < family_count; ++family) {
-			VkBool32 present = VK_FALSE;
-			vkGetPhysicalDeviceSurfaceSupportKHR(gpus[gpu], family, renderer->surface, &present);
+			VkBool32 present = renderer->headless ? VK_TRUE : VK_FALSE;
+			if(!renderer->headless) vkGetPhysicalDeviceSurfaceSupportKHR(gpus[gpu], family, renderer->surface, &present);
 			if((families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) {
 				renderer->gpu          = gpus[gpu];
 				renderer->queue_family = family;
@@ -606,7 +655,7 @@ internal b32 vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 w
 
 	const char *device_extensions[4];
 	u32         device_extension_count = 0;
-	device_extensions[device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+	if(!renderer->headless || vk_device_has_extension(renderer->gpu, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) device_extensions[device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 	if(needs_khr) {
 		device_extensions[device_extension_count++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
 		device_extensions[device_extension_count++] = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME;
@@ -632,6 +681,12 @@ internal b32 vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 w
 	// srgb, like every other desktop toolkit, so text weight matches what you'd expect.
 	VkSurfaceFormatKHR formats[32];
 	u32                format_count = ArrayCount(formats);
+	if(renderer->headless) {
+		renderer->format      = VK_FORMAT_R8G8B8A8_UNORM;
+		renderer->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+		renderer->present_mode = VK_PRESENT_MODE_FIFO_KHR;
+		if(!vk_create_offscreen(renderer, width, height)) { snprintf(vk_loader_error, sizeof(vk_loader_error), "could not make an offscreen image"); return false; }
+	} else {
 	// NOTE: VK_INCOMPLETE is fine, MoltenVK offers more than 32 formats and the first 32 hold the
 	// plain 8 bit ones we look for
 	VkResult format_result = vkGetPhysicalDeviceSurfaceFormatsKHR(renderer->gpu, renderer->surface, &format_count, formats);
@@ -669,6 +724,7 @@ internal b32 vk_init(VulkanRenderer *renderer, VulkanSurfaceSource source, u32 w
 	if(!vk_create_swapchain(renderer, width, height)) {
 		return false;
 	}
+	} // !headless
 
 	//- per frame resources
 	VkCommandPoolCreateInfo pool = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -758,7 +814,7 @@ internal b32 vk_render(VulkanRenderer *renderer, DrawList *list, FontSystem *fon
 	// NOTE: bounded wait. a window the compositor isn't showing (xwayland on another workspace,
 	// some win32 / macos occlusion cases) can hold every image back indefinitely under fifo; a
 	// timeout skips the frame and keeps the main loop (input, quitting) alive, the app retries.
-	VkResult acquire     = vkAcquireNextImageKHR(device, renderer->swapchain, 250000000ull, frame->acquired, VK_NULL_HANDLE, &image_index);
+	VkResult acquire     = renderer->headless ? VK_SUCCESS : vkAcquireNextImageKHR(device, renderer->swapchain, 250000000ull, frame->acquired, VK_NULL_HANDLE, &image_index);
 	u64      t2          = time_now_ns();
 	if(acquire == VK_ERROR_OUT_OF_DATE_KHR) {
 		renderer->swapchain_dirty = true;
@@ -863,7 +919,7 @@ internal b32 vk_render(VulkanRenderer *renderer, DrawList *list, FontSystem *fon
 	vk_image_barrier(cmd, image,
 	                 capture ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
 	                 capture ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, present_from,
-	                 VK_PIPELINE_STAGE_2_NONE, 0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+	                 VK_PIPELINE_STAGE_2_NONE, 0, renderer->headless ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 	VkCheck(vkEndCommandBuffer(cmd));
 
 	VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
@@ -876,14 +932,28 @@ internal b32 vk_render(VulkanRenderer *renderer, DrawList *list, FontSystem *fon
 	command.commandBuffer             = cmd;
 
 	VkSubmitInfo2 submit            = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-	submit.waitSemaphoreInfoCount   = 1;
+	submit.waitSemaphoreInfoCount   = renderer->headless ? 0 : 1;
 	submit.pWaitSemaphoreInfos      = &wait;
 	submit.commandBufferInfoCount   = 1;
 	submit.pCommandBufferInfos      = &command;
-	submit.signalSemaphoreInfoCount = 1;
+	submit.signalSemaphoreInfoCount = renderer->headless ? 0 : 1;
 	submit.pSignalSemaphoreInfos    = &signal;
 	u64 t3 = time_now_ns();
 	VkCheck(vkQueueSubmit2(renderer->queue, 1, &submit, frame->fence));
+
+	if(renderer->headless) {
+		// NOTE: nothing to present: the tile is read back below
+		if(capture) {
+			vkQueueWaitIdle(renderer->queue);
+			renderer->capture_request = false;
+			renderer->capture_ready   = true;
+			renderer->capture_bgra    = false;
+			renderer->capture_width   = renderer->extent.width;
+			renderer->capture_height  = renderer->extent.height;
+		}
+		renderer->frame_index = (renderer->frame_index + 1) % VK_FRAMES_IN_FLIGHT;
+		return true;
+	}
 
 	VkPresentInfoKHR present   = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
 	present.waitSemaphoreCount = 1;
@@ -950,9 +1020,10 @@ internal void vk_shutdown(VulkanRenderer *renderer)
 	vkDestroyImage(device, renderer->atlas, NULL);
 	vkFreeMemory(device, renderer->atlas_memory, NULL);
 	vk_destroy_swapchain_views(renderer);
-	vkDestroySwapchainKHR(device, renderer->swapchain, NULL);
+	if(renderer->headless) vk_destroy_offscreen(renderer);
+	if(renderer->swapchain) vkDestroySwapchainKHR(device, renderer->swapchain, NULL);
 	vkDestroyDevice(device, NULL);
-	vkDestroySurfaceKHR(renderer->instance, renderer->surface, NULL);
+	if(renderer->surface) vkDestroySurfaceKHR(renderer->instance, renderer->surface, NULL);
 	if(renderer->messenger && vkDestroyDebugUtilsMessengerEXT) {
 		vkDestroyDebugUtilsMessengerEXT(renderer->instance, renderer->messenger, NULL);
 	}

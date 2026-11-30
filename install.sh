@@ -57,7 +57,11 @@ if [ -f "build/release/design_ui.so" ]; then
 	install -m755 "build/release/design_ui.so" "${LIB_DIR}/design_ui.so.tmp"
 	mv -f "${LIB_DIR}/design_ui.so.tmp" "${LIB_DIR}/design_ui.so"
 fi
-install -Dm644 "data/${NAME}.svg"       "${ICON_DIR}/${NAME}.svg"
+if [ -f "data/${NAME}.svg" ]; then
+	install -Dm644 "data/${NAME}.svg"   "${ICON_DIR}/${NAME}.svg"
+else
+	echo "note: data/${NAME}.svg is missing, skipping the icon"
+fi
 install -d "$APP_DIR"
 sed "s|^Exec=${NAME}|Exec=${PREFIX}/bin/${NAME}|" "data/${NAME}.desktop" > "${APP_DIR}/${NAME}.desktop"
 chmod 644 "${APP_DIR}/${NAME}.desktop"
@@ -75,7 +79,7 @@ echo "installed:"
 echo "  ${BIN_DIR}/${NAME}"
 [ -f "${LIB_DIR}/design_ui.so" ] && echo "  ${LIB_DIR}/design_ui.so (live hot-reloadable)"
 echo "  ${APP_DIR}/${NAME}.desktop"
-echo "  ${ICON_DIR}/${NAME}.svg"
+[ -f "${ICON_DIR}/${NAME}.svg" ] && echo "  ${ICON_DIR}/${NAME}.svg"
 echo "  ${DOC_DIR}/"
 
 case ":$PATH:" in

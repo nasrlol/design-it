@@ -9,7 +9,7 @@ internal f32 diagram_member_world_y(Diagram *d, s32 node_index, s32 member_index
 	if(n->note[0]) y += 24.0f;
 	for(s32 s = n->first_section; s >= 0; s = d->sections[s].next) {
 		NodeSection *sec = &d->sections[s];
-		y += 20.0f;
+		y += node_section_bar(n);
 		if(!sec->collapsed) {
 			for(s32 m = sec->first_member; m >= 0; m = d->members[m].next) {
 				if(m == member_index) return y + 10.0f;
@@ -263,6 +263,90 @@ internal void diagram_update_slots(Diagram *d)
 	scratch_end(&sc);
 }
 
+// NOTE: does an axis aligned segment cross the rect
+internal b32 seg_hits_rect(Vec2f a, Vec2f b, Rect r)
+{
+	f32 x0 = Min(a.x, b.x), x1 = Max(a.x, b.x), y0 = Min(a.y, b.y), y1 = Max(a.y, b.y);
+	return x1 > r.x0 && x0 < r.x1 && y1 > r.y0 && y0 < r.y1;
+}
+
+internal b32 node_is_obstacle(Diagram *d, s32 i, DiagramEdge *e)
+{
+	DiagramNode *n = &d->nodes[i];
+	if(!n->alive || i == e->src || i == e->dst || n->kind == NODE_MODULE || n->kind == NODE_POINT || node_kind_is_lifeline(n->kind) || diagram_node_hidden(d, i)) return false;
+	return true;
+}
+
+internal f32 ortho_score(Diagram *d, DiagramEdge *e, Vec2f *pts, u32 n, Vec2f sn, Vec2f dn, Rect *obst, u32 obst_count)
+{
+	f32 score = 0.0f;
+	for(u32 i = 0; i + 1 < n; ++i) {
+		score += fabsf(pts[i + 1].x - pts[i].x) + fabsf(pts[i + 1].y - pts[i].y);
+		for(u32 o = 0; o < obst_count; ++o) if(seg_hits_rect(pts[i], pts[i + 1], obst[o])) score += 100000.0f;
+	}
+	score += (f32)n * 12.0f; // fewer bends
+	// never back along a stub: leave the source along its port, arrive along the target's
+	if(n >= 4) {
+		Vec2f v0 = {pts[2].x - pts[1].x, pts[2].y - pts[1].y};
+		Vec2f v1 = {pts[n - 2].x - pts[n - 3].x, pts[n - 2].y - pts[n - 3].y};
+		if(v0.x * sn.x + v0.y * sn.y < -0.5f) score += 5000.0f;
+		if(v1.x * dn.x + v1.y * dn.y > 0.5f)  score += 5000.0f;
+	}
+	return score;
+}
+
+// NOTE: when the plain manhattan path runs through other nodes, try the paths that turn just past
+// each of them (one vertical or one horizontal leg between the stubs) and keep the cheapest:
+// shortest, fewest bends, and above all crossing nothing. big diagrams (400+ nodes) skip it
+internal void ortho_avoid(Diagram *d, DiagramEdge *e, Vec2f sn, Vec2f dn, Vec2f *pts, u32 *count)
+{
+	u32 n = *count;
+	if(n < 4 || d->node_count > 400) return;
+	Rect obst[64];
+	u32  obst_count = 0;
+	f32  bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+	for(u32 i = 0; i < n; ++i) { bx0 = Min(bx0, pts[i].x); by0 = Min(by0, pts[i].y); bx1 = Max(bx1, pts[i].x); by1 = Max(by1, pts[i].y); }
+	b32 blocked = false;
+	for(u32 i = 0; i < d->node_count && obst_count < ArrayCount(obst); ++i) {
+		if(!node_is_obstacle(d, (s32)i, e)) continue;
+		DiagramNode *o = &d->nodes[i];
+		Rect r = {o->x - 6.0f, o->y - 6.0f, o->x + o->w + 6.0f, o->y + o->h + 6.0f};
+		// only the ones near this path can matter
+		if(r.x1 < bx0 - 300.0f || r.x0 > bx1 + 300.0f || r.y1 < by0 - 300.0f || r.y0 > by1 + 300.0f) continue;
+		obst[obst_count++] = r;
+		for(u32 k = 0; k + 1 < n && !blocked; ++k) blocked = seg_hits_rect(pts[k], pts[k + 1], r);
+	}
+	if(!blocked) return;
+
+	Vec2f p0 = pts[0], s0 = pts[1], s1 = pts[n - 2], p1 = pts[n - 1];
+	Vec2f best[8];
+	u32   best_n = n;
+	f32   best_score = ortho_score(d, e, pts, n, sn, dn, obst, obst_count);
+	b32   improved = false;
+	f32   cs[2 + 64 * 2];
+	for(u32 axis = 0; axis < 2; ++axis) {
+		// axis 0: one vertical leg at x = c, axis 1: one horizontal leg at y = c
+		u32 nc = 0;
+		cs[nc++] = axis == 0 ? (s0.x + s1.x) * 0.5f : (s0.y + s1.y) * 0.5f;
+		for(u32 o = 0; o < obst_count; ++o) {
+			cs[nc++] = axis == 0 ? obst[o].x0 - 10.0f : obst[o].y0 - 10.0f;
+			cs[nc++] = axis == 0 ? obst[o].x1 + 10.0f : obst[o].y1 + 10.0f;
+		}
+		for(u32 c = 0; c < nc; ++c) {
+			Vec2f cand[6];
+			cand[0] = p0; cand[1] = s0;
+			if(axis == 0) { cand[2] = Vec2f{cs[c], s0.y}; cand[3] = Vec2f{cs[c], s1.y}; }
+			else          { cand[2] = Vec2f{s0.x, cs[c]}; cand[3] = Vec2f{s1.x, cs[c]}; }
+			cand[4] = s1; cand[5] = p1;
+			f32 sc = ortho_score(d, e, cand, 6, sn, dn, obst, obst_count);
+			if(sc < best_score) { best_score = sc; MemCpy(best, cand, sizeof(cand)); best_n = 6; improved = true; }
+		}
+	}
+	if(!improved) return;
+	MemCpy(pts, best, sizeof(Vec2f) * best_n);
+	*count = best_n;
+}
+
 internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 {
 	MemSetZero(out, sizeof(*out));
@@ -509,6 +593,7 @@ internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 
 		pts[n++] = s1;
 		pts[n++] = p1;
+		ortho_avoid(d, e, sn, dn, pts, &n);
 
 		// simplify collinear / duplicate consecutive points
 		u32 clean = 0;
@@ -565,6 +650,7 @@ internal b32 diagram_edge_route(Diagram *d, s32 edge_index, EdgePath *out)
 		y1 = Max(y1, Max(out->c0.y, out->c1.y));
 	}
 	out->bounds = Rect{x0 - 24.0f, y0 - 24.0f, x1 + 24.0f, y1 + 24.0f};
+	if(e->label_moved) { out->label_pos.x += e->label_dx; out->label_pos.y += e->label_dy; }
 	return true;
 }
 

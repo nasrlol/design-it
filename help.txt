@@ -159,7 +159,8 @@ CONTENTS
                             runs :layout), a command still missing its
                             argument keeps the bar open and lists them
     mouse                   the wheel scrolls the list, a click picks
-  The bar opens with the commands you ran lately on top. Arguments
+  The bar opens with the commands you ran lately on top (kept between
+  runs). Arguments
   complete too: views, settings and their values (:set color scheme=),
   templates, layouts, align modes, node keys for :connect, help topics,
   and files and folders for :open, :import, :scan, :e, :save, :export.
@@ -187,12 +188,14 @@ CONTENTS
                              multi selection selects just that one)
   Shift + left click         add to / remove from the selection
   Left drag on empty space   box select (with Shift: add to the selection)
-  Double click empty space   add a node there and name it
+  Double click empty space   add a node there and name it (the kind you
+                             added last: a shape, an entity, a struct ...);
+                             Esc while naming it takes it back
   Left drag a node           move it (snaps to the grid when snap is on;
                              lines up with other nodes' edges and centres
                              on the way, hold Alt to drag freely)
-  Drag the bottom right
-  corner of a node           resize it
+  Drag a corner or a side
+  of the selected node       resize it (the middle of a side is its port)
   Double click a node        rename it
   Double click an edge       edit its label
   Drag a selected edge's     add a bend there (the dots in the middle of
@@ -204,9 +207,21 @@ CONTENTS
   Click the doc / link mark  in a node header: edit its documentation /
                              open its source link (21)
   Right drag node to node    create an edge (of the current edge tool, e)
-  Right click a node         open its source link in your editor (21);
-                             also on outline rows. Right click a line in
-                             the source view: the diagram file at that line
+  Right click                a menu for what is under the mouse: a node
+                             (open source in editor first, rename, kind,
+                             shape, fill, docs, link, duplicate, delete),
+                             an edge (label, ends, solid / dashed / dotted,
+                             reverse, bends) or empty space (add a node,
+                             shape, text or entity there, line / pen,
+                             paste, select all, fit). On outline rows it
+                             opens the node's source link; on a source view
+                             line, the diagram file at that line
+  Drag an edge's label       put it anywhere (saved; right click the edge,
+                             "Put the label back" undoes it). Labels that
+                             would overlap move apart by themselves
+  The toolbar (left)         select, shape (a list), text, line, pen,
+                             entity, node: pick one, then click where it
+                             goes (:set toolbar=off hides it)
   Drag a port dot into       a line with a loose end there (a point);
   empty space                drag the point onto a node later to connect it
   Drag a selected edge's end
@@ -239,7 +254,10 @@ CONTENTS
   H J K L             move the selection a grid step
   Ctrl+a              select all
   Ctrl+d              duplicate the selection (with the edges between)
-  Ctrl+s              save
+  Ctrl+s              save;  Ctrl+Shift+s save as
+  Ctrl+o / Ctrl+n     open a file / a new diagram (a second Ctrl+n
+                      discards unsaved edits, u brings them back)
+  Ctrl+e              export
   + / -               zoom in / out
   0                   zoom 100%
   f                   fit the whole diagram
@@ -281,7 +299,9 @@ CONTENTS
   one node is selected, and when the selection scrolls out of view.
 
   Mouse   click a value, member or section title to edit it in place;
-          < and > step a choice (kind, routing); + on a section adds a
+          a choice (kind, shape, ends ...) opens a list, a color opens
+          swatches, < and > step it; drag the card's top bar to move it
+          out of the way; + on a section adds a
           member, x on a member deletes it; [-] collapses a section;
           the x in the corner closes the card until you click the
           node again. Clicking elsewhere keeps what you typed.
@@ -307,7 +327,11 @@ CONTENTS
   Ctrl+d / Ctrl+u     half a page down / up
   l / Right           expand a tree row, or next value of a choice
   h / Left            collapse a tree row, or previous value of a choice
-  Enter / Space / o   activate: edit a value, toggle, open
+  Enter / Space / o   activate: edit a value, toggle, open; a choice
+                      opens its list, a color its swatches
+  With several nodes (or edges) selected, a style change in the
+  inspector (kind, shape, colors, border, text, line ends ...) goes to
+  all of them
   a                   inspector: add a member to the current section
   A                   inspector: add a section
   dd                  delete the row's item (member, section, node, edge)
@@ -600,6 +624,7 @@ CONTENTS
   :columns                       show hidden table columns again
   :reset                         default panel layout
   :close / :only                 close the focused tab / the other tabs
+  :kind <kind>                   change the kind of the selected nodes
   :shape <name>                  make the selection that shape (or pick
                                  what s adds); see 25
   :text [words]                  a text label at the mouse
@@ -658,7 +683,9 @@ CONTENTS
   --scan=<path>         start from scanned C / C++ headers
   --export-svg=<file>   write an svg and exit (no window needed)
   --export=<file>       export by extension and exit: .svg .mmd .md .puml
-                        .dit.txt .dit without a window, .png with one
+                        .dit.txt .dit .png, none of them needs a display
+                        (png renders offscreen on the gpu)
+  --version             print the version
   --export-style=<s>    .mmd: class | flowchart | sequence, .png: scale
   --set="name=value"    change a setting for this run (repeatable)
   --open=<view>         open or focus a view at startup
@@ -761,8 +788,8 @@ CONTENTS
 
     :repo https://cgit.example.org/proj/tree/{path}?h={ref}#n{line}
 
-  Right click the node (on the canvas or in the outline) does the same
-  as gf.
+  Right click the node: "Open source in editor" is the first item of its
+  menu. In the outline a right click opens it right away.
 
   Locally, links start from :root when set (absolute, or relative to the
   diagram file), otherwise from the git checkout around the diagram file.
@@ -857,6 +884,12 @@ CONTENTS
     b                 the pen: drag to draw freehand strokes. Each one
                       becomes a sketch you can move, resize, color and
                       delete like anything else. Esc: done
+
+  The toolbar on the canvas' left has the same tools, plus entity and
+  node: pick one and click where it goes.
+
+  Text: Shift+Enter starts a new line; a shape holds up to ~500
+  characters.
 
   Shapes: rect, rounded, ellipse, circle, diamond, hexagon,
   parallelogram, cylinder, text. Turn any selected box into one with

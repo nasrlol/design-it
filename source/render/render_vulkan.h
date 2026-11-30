@@ -64,6 +64,8 @@ struct VulkanRenderer {
 	const char    *capture_path;
 	b32            captured;
 	b32            can_capture;
+	b32            headless;          // VK_SURFACE_SOURCE_NONE: images[0] is an offscreen image, nothing is presented
+	VkDeviceMemory offscreen_memory;
 	VkBuffer       readback;
 	VkDeviceMemory readback_memory;
 	void          *readback_mapped;

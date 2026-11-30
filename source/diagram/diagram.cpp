@@ -56,6 +56,35 @@ internal const char *edge_routing_name(u32 routing) { return routing < ROUTE_COU
 internal const char *port_side_name(u32 port) { return port < PORT_COUNT ? diagram_port_side_names[port] : "?"; }
 internal b32 node_kind_is_lifeline(u32 kind) { return kind == NODE_LIFELINE || kind == NODE_ACTOR; }
 internal b32 edge_kind_is_message(u32 kind) { return kind == EDGE_MESSAGE || kind == EDGE_REPLY; }
+internal String8 node_text(Diagram *d, DiagramNode *n)
+{
+	if(n->text_len && (u64)n->text_off + n->text_len <= d->text_size) return ToString8Size((u8 *)d->text + n->text_off, n->text_len);
+	return str8(n->name);
+}
+
+// NOTE: name keeps the first line (outline, search, keys); the heap keeps the rest when there is any
+internal void diagram_set_node_text(Diagram *d, s32 node_index, const char *text, u64 size)
+{
+	DiagramNode *n = &d->nodes[node_index];
+	u64 first = 0;
+	while(first < size && text[first] != '\n') ++first;
+	u64 keep = Min(first, (u64)sizeof(n->name) - 1);
+	MemCpy(n->name, text, keep);
+	n->name[keep] = 0;
+	if(first < size || size >= sizeof(n->name)) {
+		ScratchArena sc = ScratchGet();
+		char *copy = PushArray(sc.arena, char, size + 1); // the heap may compact under text
+		MemCpy(copy, text, size);
+		diagram_set_doc(d, &d->nodes[node_index].text_off, &d->nodes[node_index].text_len, copy, size);
+		scratch_end(&sc);
+	} else {
+		n->text_off = n->text_len = 0;
+	}
+	d->dirty = true;
+	++d->version;
+}
+
+internal f32 node_section_bar(DiagramNode *n) { return n->kind == NODE_ENTITY ? 0.0f : 20.0f; }
 internal b32 node_kind_is_drawing(u32 kind) { return kind == NODE_SHAPE || kind == NODE_POINT || kind == NODE_SKETCH; }
 internal const char *node_shape_name(u32 shape) { return shape < SHAPE_COUNT ? diagram_node_shape_names[shape] : "?"; }
 internal const char *text_align_name(u32 align) { return align < TEXT_ALIGN_COUNT ? diagram_text_align_names[align] : "?"; }
@@ -490,6 +519,8 @@ internal s32 diagram_duplicate_node(Diagram *d, s32 node_index, f32 dx, f32 dy)
 	dst->radius       = src.radius;
 	dst->sketch_off   = src.sketch_off; // the heap is append only, sharing the points is fine
 	dst->sketch_len   = src.sketch_len;
+	dst->text_off     = src.text_off;
+	dst->text_len     = src.text_len;
 	dst->doc_off      = 0;
 	dst->doc_len      = 0;
 	if(src.doc_len) {
@@ -596,9 +627,10 @@ internal void diagram_compact_text(Diagram *d)
 	if((len) && (u64)(off) + (len) <= d->text_size && size + (len) <= d->text_cap) { MemCpy(fresh + size, d->text + (off), (len)); (off) = size; size += (len); } else { (off) = 0; (len) = 0; }
 	DIAGRAM_MOVE_DOC(d->doc_off, d->doc_len);
 	for(u32 i = 0; i < d->node_count; ++i) {
-		if(!d->nodes[i].alive) { d->nodes[i].doc_off = d->nodes[i].doc_len = d->nodes[i].sketch_off = d->nodes[i].sketch_len = 0; continue; }
+		if(!d->nodes[i].alive) { d->nodes[i].doc_off = d->nodes[i].doc_len = d->nodes[i].sketch_off = d->nodes[i].sketch_len = d->nodes[i].text_off = d->nodes[i].text_len = 0; continue; }
 		DIAGRAM_MOVE_DOC(d->nodes[i].doc_off, d->nodes[i].doc_len);
 		DIAGRAM_MOVE_DOC(d->nodes[i].sketch_off, d->nodes[i].sketch_len);
+		DIAGRAM_MOVE_DOC(d->nodes[i].text_off, d->nodes[i].text_len);
 	}
 	for(u32 i = 0; i < d->edge_count; ++i) {
 		if(!d->edges[i].alive) { d->edges[i].doc_off = d->edges[i].doc_len = 0; continue; }
@@ -824,10 +856,17 @@ internal void diagram_measure_node(Diagram *d, s32 node_index)
 		f32 cw    = fs * 0.70f; // bold text, generous: hinting at small zooms makes text a bit wider
 		f32 lh    = fs * 1.35f;
 		f32 wrap  = (n->shape == SHAPE_TEXT) ? 320.0f : 220.0f;
-		f32 tw    = (f32)strlen(n->name) * cw;
+		String8 full = node_text(d, n);
+		f32 tw = 0.0f, extra_lines = 0.0f;
+		for(u64 at = 0, ls = 0; at <= full.size; ++at) {
+			if(at < full.size && full.data[at] != '\n') continue;
+			tw = Max(tw, (f32)(at - ls) * cw);
+			if(at < full.size) extra_lines += 1.0f;
+			ls = at + 1;
+		}
 		f32 nw    = (f32)strlen(n->note) * cw * 0.85f;
 		f32 inner_w = Max(Min(Max(tw, nw), wrap), 24.0f);
-		f32 lines = Max(ceilf(tw / wrap), 1.0f) + (n->note[0] ? ceilf(nw / wrap) * 0.85f : 0.0f);
+		f32 lines = Max(ceilf(tw / wrap), 1.0f) + extra_lines + (n->note[0] ? ceilf(nw / wrap) * 0.85f : 0.0f);
 		f32 inner_h = lines * lh;
 		f32 fx = 1.0f, fy = 1.0f, px = 34.0f, py = 18.0f;
 		switch(n->shape) {
@@ -885,7 +924,7 @@ internal void diagram_measure_node(Diagram *d, s32 node_index)
 		}
 		for(s32 s = n->first_section; s >= 0; s = d->sections[s].next) {
 			NodeSection *sec = &d->sections[s];
-			h += 20.0f; // section header bar
+			h += node_section_bar(n); // section header bar
 			w = Max(w, (f32)strlen(sec->title) * 6.8f + 44.0f);
 			if(!sec->collapsed) {
 				for(s32 m = sec->first_member; m >= 0; m = d->members[m].next) {

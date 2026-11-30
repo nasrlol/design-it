@@ -172,6 +172,7 @@ global_variable SettingDesc ui_setting_descs[] = {
 	SettingBool("snap to grid", snap_to_grid, "S toggles on canvas"),
 	SettingChoice("default routing", default_routing, ui_routing_names, ui_routing_vals, "ortho / straight / bezier"),
 	SettingBool("minimap", show_minimap, "m toggles on canvas"),
+	SettingBool("toolbar", show_toolbar, "the drawing tools on the canvas's left"),
 	SettingBool("edge labels", show_edge_labels, 0),
 	SettingBool("node shadows", show_shadows, 0),
 	SettingBool("smart guides", smart_guides, "alignment hairlines while dragging"),
@@ -240,6 +241,7 @@ internal void settings_default(Settings *settings)
 	settings->grid_size        = 24;
 	settings->snap_to_grid     = true;
 	settings->show_minimap     = true;
+	settings->show_toolbar     = true;
 	settings->show_edge_labels = true;
 	settings->show_shadows     = true;
 	settings->smart_guides     = true;

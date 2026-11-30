@@ -470,6 +470,32 @@ internal void draw_canvas_edge(App *app, View *view, Rect rect, s32 edge_index, 
 			// NOTE: a self message's label starts right of its loop instead of sitting on it
 			if(e->src == e->dst && diagram_edge_is_message(dia, edge_index)) lp.x += tw * 0.5f + 6.0f;
 			Rect    pill = {lp.x - tw * 0.5f - 6.0f, lp.y - lh * 0.5f, lp.x + tw * 0.5f + 6.0f, lp.y + lh * 0.5f};
+			// NOTE: not on top of a label already drawn: try the middles of the other segments, then
+			// further along each. a label moved by hand stays where it was put
+			if(!e->label_moved && !diagram_edge_is_message(dia, edge_index) && ep.routing != ROUTE_BEZIER) {
+				Vec2f cands[EDGE_PATH_MAX_POINTS * 3];
+				u32   nc = 0;
+				cands[nc++] = ep.label_pos;
+				for(f32 t = 0.5f; t > 0.1f; t -= 0.25f) {
+					for(u32 sgi = 0; sgi + 1 < ep.point_count && nc < ArrayCount(cands) - 1; ++sgi) {
+						Vec2f a = ep.points[sgi], b = ep.points[sgi + 1];
+						cands[nc++] = Vec2f{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
+						if(t < 0.5f && nc < ArrayCount(cands)) cands[nc++] = Vec2f{b.x + (a.x - b.x) * t, b.y + (a.y - b.y) * t};
+					}
+				}
+				for(u32 c = 0; c < nc; ++c) {
+					Vec2f cp = canvas_w2s(view, rect, cands[c].x, cands[c].y);
+					Rect  tr = {cp.x - tw * 0.5f - 6.0f, cp.y - lh * 0.5f, cp.x + tw * 0.5f + 6.0f, cp.y + lh * 0.5f};
+					b32   hit = false;
+					for(u32 k = 0; k < app->label_placed_count && !hit; ++k) {
+						Rect o = app->label_placed[k];
+						hit = tr.x0 < o.x1 + 2.0f && tr.x1 > o.x0 - 2.0f && tr.y0 < o.y1 + 1.0f && tr.y1 > o.y0 - 1.0f;
+					}
+					if(!hit) { pill = tr; break; }
+				}
+			}
+			if(app->label_placed_count < ArrayCount(app->label_placed)) app->label_placed[app->label_placed_count++] = pill;
+			if(!app->exporting) { app->label_rects[edge_index] = pill; app->label_rects_view = (s32)(view - app->layout.views); }
 			draw_rect(d, pill, color_alpha(COLOR_BG, 0.90f * alpha_scale), 0);
 			if(e->doc_len && !app->exporting) draw_rect(d, Rect{pill.x1 - 3.0f, pill.y0, pill.x1, pill.y0 + 3.0f}, color_alpha(COLOR_ACCENT, alpha_scale), 0);
 			if(sel) draw_border(d, pill, color_alpha(COLOR_ACCENT, 0.65f), 0, 1.0f);
@@ -496,11 +522,12 @@ internal u32 canvas_wrap(FontSystem *fonts, FontKind font, f32 size, String8 tex
 	while(at < text.size && count < max) {
 		while(at < text.size && text.data[at] == ' ') ++at;
 		if(at >= text.size) break;
+		if(text.data[at] == '\n') { out[count++] = str8_zero(); ++at; continue; } // an empty line
 		u64 end = at, fit = at;
-		while(end < text.size) {
+		while(end < text.size && text.data[end] != '\n') {
 			u64 next = end;
 			while(next < text.size && text.data[next] == ' ') ++next;
-			while(next < text.size && text.data[next] != ' ') ++next;
+			while(next < text.size && text.data[next] != ' ' && text.data[next] != '\n') ++next;
 			if(font_measure(fonts, font, size, ToString8Size(text.data + at, next - at)) > max_w && fit > at) break;
 			fit = end = next;
 			if(font_measure(fonts, font, size, ToString8Size(text.data + at, next - at)) > max_w) {
@@ -513,6 +540,7 @@ internal u32 canvas_wrap(FontSystem *fonts, FontKind font, f32 size, String8 tex
 		}
 		out[count++] = ToString8Size(text.data + at, fit - at);
 		at = fit;
+		if(at < text.size && text.data[at] == '\n') ++at; // a line break ends this line
 	}
 	return count;
 }
@@ -611,8 +639,8 @@ internal void draw_canvas_shape(App *app, View *view, Rect rect, s32 node_index,
 		f32      ns    = fs * 0.85f;
 		f32      lh    = font_line_height(fonts, font, fs) * 1.05f;
 		f32      nlh   = font_line_height(fonts, FONT_REGULAR, ns) * 1.05f;
-		String8  lines[24], notes[24];
-		u32      nl    = canvas_wrap(fonts, font, fs, str8(n->name), Max(rect_w(tr), 8.0f), lines, ArrayCount(lines));
+		String8  lines[48], notes[24];
+		u32      nl    = canvas_wrap(fonts, font, fs, node_text(dia, n), Max(rect_w(tr), 8.0f), lines, ArrayCount(lines));
 		u32      nn    = n->note[0] ? canvas_wrap(fonts, FONT_REGULAR, ns, str8(n->note), Max(rect_w(tr), 8.0f), notes, ArrayCount(notes)) : 0;
 		f32      total = (f32)nl * lh + (f32)nn * nlh;
 		f32      y     = (tr.y0 + tr.y1) * 0.5f - total * 0.5f;
@@ -816,8 +844,9 @@ internal void draw_canvas_node(App *app, View *view, Rect rect, s32 node_index, 
 		}
 		for(s32 s = n->first_section; s >= 0; s = dia->sections[s].next) {
 			NodeSection *sec = &dia->sections[s];
-			f32 sh = 20.0f * z;
+			f32 sh = node_section_bar(n) * z;
 			draw_rect(d, Rect{nr.x0, y, nr.x1, y + 1.0f}, color_alpha(COLOR_PANEL_EDGE, alpha_scale), 0);
+			if(sh > 0.0f) {
 			draw_rect(d, Rect{nr.x0 + 1.0f, y + 1.0f, nr.x1 - 1.0f, y + sh}, color_alpha(COLOR_HEADER, 0.75f * alpha_scale), 0);
 			Rect srow = {nr.x0 + 1.0f, y + 1.0f, nr.x1 - 1.0f, y + sh};
 			if(here && app->canvas_mouse_y >= srow.y0 && app->canvas_mouse_y < srow.y1) hover_set(app, HOVER_SECTION, s, node_index);
@@ -828,6 +857,7 @@ internal void draw_canvas_node(App *app, View *view, Rect rect, s32 node_index, 
 			f32 sb = ui_baseline(app, FONT_MONO, sfont * 0.85f, y, sh);
 			draw_text(d, fonts, FONT_MONO, sfont * 0.85f, nr.x0 + pad, sb, str8(sec->collapsed ? "+" : "-"), color_alpha(COLOR_TEXT_FAINT, alpha_scale));
 			draw_text_fit(d, fonts, FONT_MONO, sfont * 0.85f, nr.x0 + pad + 11.0f * z, sb, rect_w(nr) - pad * 2.0f - 12.0f * z, str8(sec->title), color_alpha(COLOR_TEXT_DIM, alpha_scale));
+			}
 			y += sh;
 
 			if(!sec->collapsed) {
@@ -906,7 +936,15 @@ internal void draw_node_handles(App *app, Rect nr, s32 node_index, b32 sel, f32 
 		}
 	}
 	if(sel && z >= 0.35f) {
-		draw_square(d, nr.x1 - 3.5f, nr.y1 - 3.5f, 3.5f, COLOR_ACCENT);
+		if(node_index == app->active_node && app->diagram->nodes[node_index].kind != NODE_POINT) {
+			f32 xs[2] = {nr.x0, nr.x1}, ys[2] = {nr.y0, nr.y1};
+			for(u32 hy = 0; hy < 2; ++hy) for(u32 hx = 0; hx < 2; ++hx) {
+				draw_square(d, xs[hx], ys[hy], 4.0f, COLOR_BG);
+				draw_square(d, xs[hx], ys[hy], 3.0f, COLOR_ACCENT);
+			}
+		} else {
+			draw_square(d, nr.x1 - 3.5f, nr.y1 - 3.5f, 3.5f, COLOR_ACCENT);
+		}
 	}
 }
 
@@ -973,6 +1011,8 @@ internal void draw_canvas_layers(App *app, View *view, Rect rect)
 	s32      focus = app->exporting ? -1 : app->active_node;
 	dia->visible_nodes = 0;
 	dia->visible_edges = 0;
+	app->label_placed_count = 0;
+	if(!app->exporting && dia->edge_count) MemSetZero(app->label_rects, sizeof(Rect) * dia->edge_count);
 
 	// 1. Containers
 	for(u32 i = 0; i < dia->node_count; ++i) {
@@ -1135,9 +1175,15 @@ internal void canvas_move_selection(App *app, f32 dx, f32 dy)
 }
 
 // NOTE: a new node centred near (wx, wy), selected, with its name up for typing
+internal s32 canvas_add_shape_at(App *app, f32 wx, f32 wy, u32 shape, const char *text);
+
+// NOTE: double click / a: the kind added last (a struct the first time), so drawing shapes keeps
+// adding shapes and an er diagram keeps adding entities
 internal s32 canvas_add_node_at(App *app, f32 wx, f32 wy)
 {
 	Diagram *dia = app->diagram;
+	if(app->add_kind == NODE_SHAPE) return canvas_add_shape_at(app, wx, wy, app->shape_tool, "");
+	u32 kind = (app->add_kind < NODE_KIND_COUNT && !node_kind_is_drawing(app->add_kind)) ? app->add_kind : NODE_STRUCT;
 	diagram_push_undo(dia);
 	f32 x = wx - 100.0f, y = wy - 36.0f;
 	if(ui_theme.snap_to_grid && ui_theme.grid_size >= 8) {
@@ -1145,15 +1191,21 @@ internal s32 canvas_add_node_at(App *app, f32 wx, f32 wy)
 		x = roundf(x / g) * g;
 		y = roundf(y / g) * g;
 	}
-	s32 ni = diagram_add_node(dia, NODE_STRUCT, "NewStruct", x, y);
+	s32 ni = diagram_add_node(dia, (NodeKind)kind, kind == NODE_STRUCT ? "NewStruct" : (kind == NODE_ENTITY ? "NewEntity" : node_kind_name(kind)), x, y);
 	if(ni < 0) { app_message(app, "the diagram is full"); return -1; }
-	s32 s = diagram_add_section(dia, ni, "fields");
-	diagram_add_member(dia, s, '+', "field", "u32", "");
+	if(kind == NODE_ENTITY) {
+		s32 s = diagram_add_section(dia, ni, "attributes");
+		diagram_add_member(dia, s, 0, "id", "int", "PK");
+	} else if(kind == NODE_STRUCT || kind == NODE_CLASS) {
+		s32 s = diagram_add_section(dia, ni, "fields");
+		diagram_add_member(dia, s, '+', "field", "u32", "");
+	}
 	diagram_clear_selection(dia);
 	dia->nodes[ni].selected = true;
 	app->active_node        = ni;
 	app->active_edge        = -1;
 	start_edit(app, EDIT_NODE_NAME, ni, dia->nodes[ni].name);
+	app->edit_new_node = ni;
 	return ni;
 }
 
@@ -1179,7 +1231,9 @@ internal s32 canvas_add_shape_at(App *app, f32 wx, f32 wy, u32 shape, const char
 	app->active_node = ni;
 	app->active_edge = -1;
 	app->shape_tool  = shape == SHAPE_TEXT ? app->shape_tool : shape;
+	if(shape != SHAPE_TEXT) app->add_kind = NODE_SHAPE;
 	start_edit(app, EDIT_NODE_NAME, ni, n->name);
+	app->edit_new_node = ni;
 	return ni;
 }
 
@@ -1280,6 +1334,125 @@ internal void canvas_finish_pen(App *app, View *view)
 	scratch_end(&sc);
 }
 
+internal void menu_open_canvas(App *app, f32 x, f32 y, f32 wx, f32 wy, s32 node, s32 edge);
+
+internal void menu_begin(App *app, f32 x, f32 y);
+internal MenuItem *menu_add(App *app, const char *label, const char *key, u32 action, s32 value, const char *text);
+internal void menu_show(App *app);
+
+// NOTE: the drawing tools, a strip on the canvas' left: select, shape (a pick list), text, line,
+// pen, entity, node. a tool button stays lit while its tool is on
+typedef enum ToolButton { TB_SELECT, TB_SHAPE, TB_TEXT, TB_LINE, TB_PEN, TB_ENTITY, TB_NODE, TB_COUNT } ToolButton;
+
+internal Rect toolbar_rect(Rect canvas)
+{
+	f32 b = 30.0f;
+	return Rect{canvas.x0 + 8.0f, canvas.y0 + 40.0f, canvas.x0 + 8.0f + b + 6.0f, canvas.y0 + 40.0f + (b + 2.0f) * (f32)TB_COUNT + 4.0f};
+}
+
+internal void toolbar_icon(App *app, u32 b, Rect r, u32 col)
+{
+	DrawList *d = &app->draw;
+	f32 cx = (r.x0 + r.x1) * 0.5f, cy = (r.y0 + r.y1) * 0.5f;
+	Rect in = rect_shrink(r, 8.0f);
+	switch(b) {
+		case TB_SELECT:
+			draw_line(d, cx - 5, cy - 7, cx - 5, cy + 6, 1.5f, col);
+			draw_line(d, cx - 5, cy - 7, cx + 5, cy + 2, 1.5f, col);
+			draw_line(d, cx - 5, cy + 6, cx - 1, cy + 2, 1.5f, col);
+			draw_line(d, cx - 1, cy + 2, cx + 5, cy + 2, 1.5f, col);
+			break;
+		case TB_SHAPE:
+			switch(app->shape_tool) {
+				case SHAPE_ELLIPSE: case SHAPE_CIRCLE: draw_ellipse(d, in, col, 1.4f); break;
+				case SHAPE_DIAMOND:  draw_diamond(d, rect_shrink(r, 6.0f), col, 1.4f); break;
+				case SHAPE_HEXAGON:  draw_hexagon(d, in, 4.0f, col, 1.4f); break;
+				case SHAPE_PARALLELOGRAM: draw_parallelogram(d, in, 4.0f, col, 1.4f); break;
+				case SHAPE_RECT:     draw_border(d, in, col, 0, 1.4f); break;
+				default:             draw_border(d, in, col, 4, 1.4f); break;
+			}
+			draw_triangle(d, Rect{r.x1 - 7, r.y1 - 7, r.x1 - 3, r.y1 - 3}, color_alpha(col, 0.6f)); // it has a list
+			break;
+		case TB_TEXT: {
+			FontSystem *fonts = &app->fonts;
+			f32 w = font_measure(fonts, FONT_SEMIBOLD, UI_FONT + 3, str8((char *)"T"));
+			draw_text(d, fonts, FONT_SEMIBOLD, UI_FONT + 3, cx - w * 0.5f, ui_baseline(app, FONT_SEMIBOLD, UI_FONT + 3, r.y0, rect_h(r)), str8((char *)"T"), col);
+		} break;
+		case TB_LINE:
+			draw_line(d, in.x0, in.y1, in.x1, in.y0, 1.5f, col);
+			draw_arrow(d, in.x1 - 6, in.y0 + 6, in.x1, in.y0, 3.5f, 0.0f, DRAW_ARROW_TRIANGLE, col);
+			break;
+		case TB_PEN:
+			draw_line(d, in.x0, cy + 2, in.x0 + 4, cy - 3, 1.5f, col);
+			draw_line(d, in.x0 + 4, cy - 3, cx, cy + 3, 1.5f, col);
+			draw_line(d, cx, cy + 3, in.x1 - 3, cy - 4, 1.5f, col);
+			draw_line(d, in.x1 - 3, cy - 4, in.x1, cy, 1.5f, col);
+			break;
+		case TB_ENTITY:
+			draw_border(d, in, col, 0, 1.3f);
+			draw_rect(d, Rect{in.x0, in.y0, in.x1, in.y0 + 4}, col, 0);
+			draw_line(d, in.x0 + 3, cy + 1, in.x1 - 3, cy + 1, 1.0f, col);
+			draw_line(d, in.x0 + 3, cy + 4, in.x1 - 5, cy + 4, 1.0f, col);
+			break;
+		case TB_NODE:
+			draw_border(d, in, col, 0, 1.3f);
+			draw_line(d, in.x0, in.y0 + 5, in.x1, in.y0 + 5, 1.0f, col);
+			break;
+	}
+}
+
+internal void canvas_toolbar(App *app, PlatformInput *input, Rect canvas, b32 modal)
+{
+	if(!ui_theme.show_toolbar || app->exporting || rect_h(canvas) < 300.0f) return;
+	DrawList   *d     = &app->draw;
+	FontSystem *fonts = &app->fonts;
+	Rect bar = toolbar_rect(canvas);
+	draw_rect(d, bar, color_alpha(COLOR_TAB_ACTIVE, 0.94f), 5);
+	draw_border(d, bar, COLOR_PANEL_EDGE, 5, 1);
+	const char *tips[TB_COUNT] = {"select  (esc)", "shape  (s, :shape)", "text  (t)", "line  (w)", "pen  (b)", "entity", "node  (a)"};
+	for(u32 b = 0; b < TB_COUNT; ++b) {
+		Rect r   = {bar.x0 + 3, bar.y0 + 3 + 32.0f * b, bar.x1 - 3, bar.y0 + 3 + 32.0f * b + 30.0f};
+		b32  on  = (b == TB_SELECT && app->canvas_tool == TOOL_SELECT) || (b == TB_LINE && app->canvas_tool == TOOL_LINE) ||
+		           (b == TB_PEN && app->canvas_tool == TOOL_PEN) ||
+		           (app->canvas_tool == TOOL_PLACE && ((b == TB_SHAPE && app->place_kind == NODE_SHAPE && !app->place_text) || (b == TB_TEXT && app->place_text) ||
+		                                               (b == TB_ENTITY && app->place_kind == NODE_ENTITY) || (b == TB_NODE && app->place_kind == NODE_STRUCT)));
+		b32  hov = !modal && ui_hovered(input, r);
+		if(on) draw_rect(d, r, COLOR_SELECTED, 4);
+		else if(hov) draw_rect(d, r, COLOR_HOVER, 4);
+		toolbar_icon(app, b, r, on ? COLOR_ACCENT : (hov ? COLOR_TEXT : COLOR_TEXT_DIM));
+		if(hov) {
+			app->canvas_cursor = PLATFORM_CURSOR_POINTER;
+			String8 tip = str8((char *)tips[b]);
+			f32 tw = font_measure(fonts, FONT_REGULAR, UI_FONT_SMALL, tip);
+			Rect tr = {r.x1 + 10, r.y0 + 4, r.x1 + 26 + tw, r.y1 - 4};
+			draw_rect(d, tr, COLOR_TAB_ACTIVE, 3);
+			draw_border(d, tr, COLOR_PANEL_EDGE, 3, 1);
+			draw_text(d, fonts, FONT_REGULAR, UI_FONT_SMALL, tr.x0 + 8, ui_baseline(app, FONT_REGULAR, UI_FONT_SMALL, tr.y0, rect_h(tr)), tip, COLOR_TEXT);
+		}
+		if(hov && ButtonPressed(input->mouse[0])) {
+			switch(b) {
+				case TB_SELECT: app->canvas_tool = TOOL_SELECT; break;
+				case TB_LINE:   app->canvas_tool = app->canvas_tool == TOOL_LINE ? TOOL_SELECT : TOOL_LINE; break;
+				case TB_PEN:    app->canvas_tool = app->canvas_tool == TOOL_PEN ? TOOL_SELECT : TOOL_PEN; break;
+				case TB_SHAPE: {
+					menu_begin(app, r.x1 + 6, r.y0);
+					for(u32 sh = 0; sh < SHAPE_COUNT; ++sh) {
+						if(sh == SHAPE_TEXT) continue;
+						MenuItem *it = menu_add(app, node_shape_name(sh), "", MENU_FN, FN_PLACE_SHAPE, NULL);
+						it->value   = (s32)sh;
+						it->checked = (sh == app->shape_tool);
+					}
+					menu_show(app);
+				} break;
+				case TB_TEXT:   app->canvas_tool = TOOL_PLACE; app->place_kind = NODE_SHAPE; app->place_text = true; break;
+				case TB_ENTITY: app->canvas_tool = TOOL_PLACE; app->place_kind = NODE_ENTITY; app->place_text = false; break;
+				case TB_NODE:   app->canvas_tool = TOOL_PLACE; app->place_kind = NODE_STRUCT; app->place_text = false; break;
+			}
+			if(app->canvas_tool == TOOL_PLACE) app_message(app, "click where it goes  (esc: cancel)");
+		}
+	}
+}
+
 internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view, Rect rect, b32 focused)
 {
 	Diagram    *dia   = app->diagram;
@@ -1306,6 +1479,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 
 	//- the floating inspector claims its rect before the diagram sees the mouse
 	b32 over_card = card_place(app, input, vi, view, rect) && ui_hovered(input, app->card_rect);
+	if(ui_theme.show_toolbar && rect_h(rect) >= 300.0f && ui_hovered(input, toolbar_rect(rect))) over_card = true; // the toolbar takes its clicks
 
 	//- mouse interaction on canvas
 	b32 over = ui_hovered(input, rect) && !modal && !over_card && app->drag_view < 0 && app->resize_panel < 0;
@@ -1412,7 +1586,26 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 		// Check if hovering a port dot or resize handle of hit_node / active_node / near_node
 		s32 port_node   = -1;
 		s32 resize_node = -1;
-		for(s32 cand_i = 0; cand_i < 3; ++cand_i) {
+		u32 resize_edges = 2 | 8;
+		// NOTE: the selected node has 8 handles: its corners and the middles of its sides
+		if(app->active_node >= 0 && app->active_node < (s32)dia->node_count && dia->nodes[app->active_node].alive && dia->nodes[app->active_node].selected &&
+		   !node_kind_is_lifeline(dia->nodes[app->active_node].kind) && dia->nodes[app->active_node].kind != NODE_POINT && !bend_hit_any(bend_hit)) {
+			DiagramNode *an = &dia->nodes[app->active_node];
+			Vec2f a0 = canvas_w2s(view, rect, an->x, an->y), a1 = canvas_w2s(view, rect, an->x + an->w, an->y + an->h);
+			// NOTE: a corner moves two sides; along a side (not at its middle, where the port dot is) one
+			f32 mx = input->mouse_x, my = input->mouse_y, cx = (a0.x + a1.x) * 0.5f, cy = (a0.y + a1.y) * 0.5f;
+			b32 near_l = fabsf(mx - a0.x) < 5.0f, near_r = fabsf(mx - a1.x) < 5.0f, near_t = fabsf(my - a0.y) < 5.0f, near_b = fabsf(my - a1.y) < 5.0f;
+			b32 in_x = mx > a0.x - 5.0f && mx < a1.x + 5.0f, in_y = my > a0.y - 5.0f && my < a1.y + 5.0f;
+			u32 e = 0;
+			if(near_l && in_y) e |= 1;
+			if(near_r && in_y) e |= 2;
+			if(near_t && in_x) e |= 4;
+			if(near_b && in_x) e |= 8;
+			b32 corner = (e & 3) && (e & 12);
+			b32 at_port = (!corner && (e & 3) && fabsf(my - cy) < 9.0f) || (!corner && (e & 12) && fabsf(mx - cx) < 9.0f);
+			if(e && !at_port && a1.x - a0.x > 14.0f && a1.y - a0.y > 14.0f) { resize_node = app->active_node; resize_edges = e; }
+		}
+		for(s32 cand_i = 0; cand_i < 3 && resize_node < 0; ++cand_i) {
 			s32 cand = (cand_i == 0) ? hit_node : (cand_i == 1) ? app->active_node : near_node;
 			if(cand < 0 || cand >= (s32)dia->node_count || !dia->nodes[cand].alive || diagram_node_hidden(dia, cand)) continue;
 			if(bend_hit_any(bend_hit)) break;
@@ -1447,23 +1640,34 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			}
 		}
 
+		b32 over_label = false;
+		if(app->label_rects_view == vi) for(u32 i = 0; i < dia->edge_count && !over_label; ++i) over_label = dia->edges[i].alive && rect_w(app->label_rects[i]) > 0.0f && ui_hovered(input, app->label_rects[i]);
 		if(app->canvas_tool != TOOL_SELECT) app->canvas_cursor = PLATFORM_CURSOR_CROSSHAIR;
+		else if(over_label) app->canvas_cursor = PLATFORM_CURSOR_MOVE;
 		else if(bend_hit_any(bend_hit)) app->canvas_cursor = PLATFORM_CURSOR_MOVE;
 		else if(marker_node >= 0) app->canvas_cursor = PLATFORM_CURSOR_POINTER;
 		else if(hit_node >= 0 && node_kind_is_lifeline(dia->nodes[hit_node].kind) && mworld.y > dia->nodes[hit_node].y + dia->nodes[hit_node].header_h) app->canvas_cursor = PLATFORM_CURSOR_CROSSHAIR;
 		else if(hit_edge >= 0 && diagram_edge_is_message(dia, hit_edge)) app->canvas_cursor = PLATFORM_CURSOR_RESIZE_Y;
-		else if(resize_node >= 0) app->canvas_cursor = PLATFORM_CURSOR_RESIZE_NWSE;
+		else if(resize_node >= 0) app->canvas_cursor = (resize_edges == 1 || resize_edges == 2) ? PLATFORM_CURSOR_RESIZE_X : ((resize_edges == 4 || resize_edges == 8) ? PLATFORM_CURSOR_RESIZE_Y : PLATFORM_CURSOR_RESIZE_NWSE);
 		else if(port_node >= 0) app->canvas_cursor = PLATFORM_CURSOR_CROSSHAIR;
 		else if(hit_node >= 0) app->canvas_cursor = PLATFORM_CURSOR_MOVE;
 		else if(hit_edge >= 0) app->canvas_cursor = PLATFORM_CURSOR_POINTER;
 
 		// Middle button or Right-button on empty space = pan; Right-button on node = quick connect edge!
 		if(ButtonPressed(input->mouse[2]) || (ButtonPressed(input->mouse[1]) && hit_node < 0)) {
+			app->canvas_connect_right = ButtonPressed(input->mouse[1]);
+			app->canvas_press_edge    = hit_edge;
 			app->layout.focused      = panel;
 			app->canvas_drag         = CANVAS_DRAG_PAN;
 			app->canvas_drag_view    = vi;
 			app->canvas_drag_start_x = input->mouse_x;
 			app->canvas_drag_start_y = input->mouse_y;
+		} else if(ButtonPressed(input->mouse[0]) && app->canvas_tool == TOOL_PLACE) {
+			app->layout.focused = panel;
+			app->canvas_tool    = TOOL_SELECT;
+			if(app->place_text) canvas_add_shape_at(app, mworld.x, mworld.y, SHAPE_TEXT, "");
+			else if(app->place_kind == NODE_SHAPE) canvas_add_shape_at(app, mworld.x, mworld.y, app->shape_tool, "");
+			else { app->add_kind = app->place_kind; canvas_add_node_at(app, mworld.x, mworld.y); }
 		} else if(ButtonPressed(input->mouse[0]) && app->canvas_tool != TOOL_SELECT && !bend_hit_any(bend_hit)) {
 			// NOTE: the line and pen tools take every left drag, over nodes too
 			app->layout.focused   = panel;
@@ -1495,7 +1699,33 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			b32 twice = (now - app->last_click_ns < (u64)ui_theme.double_click_ms * 1000000ull) &&
 			            fabsf(input->mouse_x - app->last_click_x) < 5.0f && fabsf(input->mouse_y - app->last_click_y) < 5.0f;
 
-			if(bend_hit.end > 0) {
+			// NOTE: a label (as drawn last frame) takes the press before its edge: drag it anywhere
+			s32 label_edge = -1;
+			if(app->label_rects_view == vi) {
+				for(u32 i = 0; i < dia->edge_count; ++i) {
+					Rect lr = app->label_rects[i];
+					if(dia->edges[i].alive && rect_w(lr) > 0.0f && ui_hovered(input, lr)) { label_edge = (s32)i; break; }
+				}
+			}
+			if(label_edge >= 0 && !bend_hit_any(bend_hit)) {
+				diagram_clear_selection(dia);
+				dia->edges[label_edge].selected = true;
+				app->active_edge = label_edge;
+				app->active_node = -1;
+				if(twice) {
+					start_edit(app, EDIT_EDGE_LABEL, label_edge, dia->edges[label_edge].label);
+					now = 0;
+				} else {
+					Rect  lr = app->label_rects[label_edge];
+					Vec2f lc = canvas_s2w(view, rect, (lr.x0 + lr.x1) * 0.5f, (lr.y0 + lr.y1) * 0.5f);
+					app->canvas_drag         = CANVAS_DRAG_LABEL;
+					app->canvas_drag_view    = vi;
+					app->canvas_drag_edge    = label_edge;
+					app->canvas_drag_grab_x  = mworld.x - lc.x; // where in the label the press was
+					app->canvas_drag_grab_y  = mworld.y - lc.y;
+					app->canvas_drag_moved   = false;
+				}
+			} else if(bend_hit.end > 0) {
 				// NOTE: undo is pushed on a successful drop
 				app->canvas_drag      = CANVAS_DRAG_ENDPOINT;
 				app->canvas_drag_view = vi;
@@ -1548,8 +1778,11 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				app->canvas_drag      = CANVAS_DRAG_RESIZE;
 				app->canvas_drag_view = vi;
 				app->canvas_drag_node = resize_node;
-				app->canvas_drag_grab_x = dia->nodes[resize_node].x + dia->nodes[resize_node].w - mworld.x;
-				app->canvas_drag_grab_y = dia->nodes[resize_node].y + dia->nodes[resize_node].h - mworld.y;
+				DiagramNode *rn = &dia->nodes[resize_node];
+				app->canvas_drag_grab_x = mworld.x;
+				app->canvas_drag_grab_y = mworld.y;
+				app->resize_edges = resize_edges;
+				app->resize_x0 = rn->x; app->resize_y0 = rn->y; app->resize_x1 = rn->x + rn->w; app->resize_y1 = rn->y + rn->h;
 			} else if(port_node >= 0) {
 				app->canvas_connect_right = false;
 				if(!dia->nodes[port_node].selected) {
@@ -1573,14 +1806,14 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				} else if(!hn->collapsed && view->cam_zoom >= 0.44f && mworld.y > hn->y + hn->header_h) {
 					f32 sy = hn->y + hn->header_h + (hn->note[0] ? 24.0f : 0.0f);
 					for(s32 s = hn->first_section; s >= 0; s = dia->sections[s].next) {
-						if(mworld.y >= sy && mworld.y <= sy + 20.0f) {
+						if(node_section_bar(hn) > 0.0f && mworld.y >= sy && mworld.y <= sy + 20.0f) {
 							diagram_push_undo(dia);
 							dia->sections[s].collapsed = !dia->sections[s].collapsed;
 							diagram_measure_node(dia, hit_node);
 							toggled = true;
 							break;
 						}
-						sy += 20.0f + (dia->sections[s].collapsed ? 0.0f : (f32)dia->sections[s].member_count * 20.0f + 4.0f);
+						sy += node_section_bar(hn) + (dia->sections[s].collapsed ? 0.0f : (f32)dia->sections[s].member_count * 20.0f + 4.0f);
 					}
 				}
 
@@ -1679,6 +1912,19 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					app->canvas_cursor       = PLATFORM_CURSOR_GRABBING;
 				} else {
 					app->canvas_drag = CANVAS_DRAG_NONE;
+					// NOTE: a right click that never moved: the menu for the edge under it, or for the canvas
+					f32 px = input->mouse_x - app->canvas_press_x, py = input->mouse_y - app->canvas_press_y;
+					if(app->canvas_connect_right && px * px + py * py < 4.0f * 4.0f) {
+						s32 e = app->canvas_press_edge;
+						if(e >= 0 && e < (s32)dia->edge_count && dia->edges[e].alive) {
+							if(!dia->edges[e].selected) { diagram_clear_selection(dia); dia->edges[e].selected = true; }
+							app->active_edge = e; app->active_node = -1;
+						} else {
+							e = -1;
+						}
+						menu_open_canvas(app, input->mouse_x, input->mouse_y, mworld.x, mworld.y, -1, e);
+					}
+					app->canvas_connect_right = false;
 				}
 			} break;
 
@@ -1847,16 +2093,26 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				if(input->mouse[0].ended_down && app->canvas_drag_node >= 0 && dia->nodes[app->canvas_drag_node].alive) {
 					DiagramNode *rn = &dia->nodes[app->canvas_drag_node];
 					rn->manual_size = true;
-					rn->w = Max(rn->min_w, mworld.x + app->canvas_drag_grab_x - rn->x);
-					rn->h = Max(rn->min_h, mworld.y + app->canvas_drag_grab_y - rn->y);
-					app->canvas_cursor = PLATFORM_CURSOR_RESIZE_NWSE;
+					f32 dx = mworld.x - app->canvas_drag_grab_x, dy = mworld.y - app->canvas_drag_grab_y;
+					f32 x0 = app->resize_x0, y0 = app->resize_y0, x1 = app->resize_x1, y1 = app->resize_y1;
+					u32 e  = app->resize_edges;
+					if(e & 1) x0 = Min(x0 + dx, x1 - rn->min_w);
+					if(e & 2) x1 = Max(x1 + dx, x0 + rn->min_w);
+					if(e & 4) y0 = Min(y0 + dy, y1 - rn->min_h);
+					if(e & 8) y1 = Max(y1 + dy, y0 + rn->min_h);
+					if(rn->kind == NODE_SHAPE && rn->shape == SHAPE_CIRCLE) { f32 side = Max(x1 - x0, y1 - y0); if(e & 1) x0 = x1 - side; else x1 = x0 + side; if(e & 4) y0 = y1 - side; else y1 = y0 + side; }
+					rn->x = x0; rn->y = y0; rn->w = x1 - x0; rn->h = y1 - y0;
+					app->canvas_cursor = (e == 1 || e == 2) ? PLATFORM_CURSOR_RESIZE_X : ((e == 4 || e == 8) ? PLATFORM_CURSOR_RESIZE_Y : PLATFORM_CURSOR_RESIZE_NWSE);
 				} else {
 					// snap the dragged corner to the grid, like a moved node
 					if(app->canvas_drag_node >= 0 && dia->nodes[app->canvas_drag_node].alive && ui_theme.snap_to_grid && ui_theme.grid_size >= 8) {
 						DiagramNode *rn = &dia->nodes[app->canvas_drag_node];
 						f32 g = (f32)ui_theme.grid_size;
-						rn->w = Max(rn->min_w, roundf((rn->x + rn->w) / g) * g - rn->x);
-						rn->h = Max(rn->min_h, roundf((rn->y + rn->h) / g) * g - rn->y);
+						u32 e = app->resize_edges;
+						if(e & 1) { f32 r = rn->x + rn->w; rn->x = Min(roundf(rn->x / g) * g, r - rn->min_w); rn->w = r - rn->x; }
+						if(e & 4) { f32 b = rn->y + rn->h; rn->y = Min(roundf(rn->y / g) * g, b - rn->min_h); rn->h = b - rn->y; }
+						if(e & 2) rn->w = Max(rn->min_w, roundf((rn->x + rn->w) / g) * g - rn->x);
+						if(e & 8) rn->h = Max(rn->min_h, roundf((rn->y + rn->h) / g) * g - rn->y);
 					}
 					diagram_fit_containers(dia);
 					dia->dirty = true;
@@ -1880,7 +2136,9 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					// NOTE: a right click (no drag) on a node opens its source link in the editor
 					if(app->canvas_connect_right && !moved && target == app->canvas_drag_node && target >= 0) {
 						app->canvas_drag = CANVAS_DRAG_NONE;
-						app_open_link(app, target, false);
+						if(!dia->nodes[target].selected) { diagram_clear_selection(dia); dia->nodes[target].selected = true; }
+						app->active_node = target; app->active_edge = -1;
+						menu_open_canvas(app, input->mouse_x, input->mouse_y, mworld.x, mworld.y, target, -1);
 						break;
 					}
 					// a port dragged into empty space: the line ends in a loose point there
@@ -1918,6 +2176,27 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					}
 					app->canvas_drag = CANVAS_DRAG_NONE;
 				}
+			} break;
+
+			case CANVAS_DRAG_LABEL: {
+				s32 ei = app->canvas_drag_edge;
+				if(ei < 0 || ei >= (s32)dia->edge_count || !dia->edges[ei].alive || !input->mouse[0].ended_down) { app->canvas_drag = CANVAS_DRAG_NONE; break; }
+				f32 px = input->mouse_x - app->canvas_press_x, py = input->mouse_y - app->canvas_press_y;
+				if(!app->canvas_drag_moved && px * px + py * py < 4.0f * 4.0f) break;
+				if(!app->canvas_drag_moved) { diagram_push_undo(dia); app->canvas_drag_moved = true; }
+				DiagramEdge *e = &dia->edges[ei];
+				EdgePath ep;
+				b32 was = e->label_moved;
+				e->label_moved = false; // the automatic spot, the offset is from there
+				if(diagram_edge_route(dia, ei, &ep)) {
+					e->label_dx = mworld.x - app->canvas_drag_grab_x - ep.label_pos.x;
+					e->label_dy = mworld.y - app->canvas_drag_grab_y - ep.label_pos.y;
+					e->label_moved = true;
+					dia->dirty = true;
+				} else {
+					e->label_moved = was;
+				}
+				app->canvas_cursor = PLATFORM_CURSOR_GRABBING;
 			} break;
 
 			case CANVAS_DRAG_PEN: {
@@ -2091,6 +2370,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 
 	// Minimap (bottom-right)
 	draw_canvas_minimap(app, input, view, rect, modal || over_card);
+	canvas_toolbar(app, input, rect, modal);
 
 	// Marker tooltips: the doc text, or where the link goes
 	if(tooltip_node >= 0 && !modal && app->canvas_drag == CANVAS_DRAG_NONE) {

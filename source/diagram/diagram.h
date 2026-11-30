@@ -193,6 +193,8 @@ struct DiagramNode {
 	f32  radius;        // corner radius, 0 = default
 	u32  sketch_off;    // NODE_SKETCH: "x,y x,y ..." in Diagram.text, 0..1000 across the node box
 	u32  sketch_len;
+	u32  text_off;      // NODE_SHAPE: the whole text in Diagram.text when it has line breaks or is
+	u32  text_len;      // longer than name (name then holds its first line)
 };
 
 typedef struct Vec2f Vec2f;
@@ -232,6 +234,8 @@ struct DiagramEdge {
 	u32   dst_head;
 	u32   line_style;   // LineStyle
 	f32   width;        // line width, 0 = default
+	b32   label_moved;  // the label was dragged: it sits at label_pos + (label_dx, label_dy)
+	f32   label_dx, label_dy;
 };
 
 // NOTE: an edge's look with the kind's defaults filled in
@@ -354,6 +358,9 @@ internal s32         node_shape_parse(const char *name);
 internal s32         edge_head_parse(const char *name);
 internal EdgeStyle   edge_style(DiagramEdge *e);
 internal b32         node_kind_is_drawing(u32 kind); // shape / point / sketch: no header, no sections
+internal f32         node_section_bar(DiagramNode *n);
+internal String8     node_text(Diagram *d, DiagramNode *n);             // a shape's whole text (else the name)
+internal void        diagram_set_node_text(Diagram *d, s32 node_index, const char *text, u64 size); // height of a section's title bar (0: entities show rows only)
 
 //- lifecycle
 internal void diagram_init(Arena *arena, Diagram *d);

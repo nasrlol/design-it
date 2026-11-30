@@ -142,6 +142,7 @@ typedef enum UIOverlay {
 	UI_OVERLAY_EDIT,    // inline text edit for inspector / settings / node rename
 	UI_OVERLAY_DOC,     // multi-line documentation editor
 	UI_OVERLAY_MESSAGES,// :messages, the message history
+	UI_OVERLAY_MENU,    // a popup menu: right click, a pick list, colors
 } UIOverlay;
 
 typedef enum EditTargetKind {
@@ -184,6 +185,7 @@ typedef enum CanvasDragMode {
 	CANVAS_DRAG_ENDPOINT, // dragging the selected edge's src (canvas_drag_bend 1) or dst (2) end to another node
 	CANVAS_DRAG_PEN,      // pen tool: a freehand stroke
 	CANVAS_DRAG_LINE,     // line tool: a line from the press to the release, loose ends become points
+	CANVAS_DRAG_LABEL,    // moving an edge's label (canvas_drag_edge)
 } CanvasDragMode;
 
 // NOTE: what a left drag on the canvas does. select is the normal mode, the others stay on until esc
@@ -191,6 +193,7 @@ typedef enum CanvasTool {
 	TOOL_SELECT,
 	TOOL_LINE,
 	TOOL_PEN,
+	TOOL_PLACE,   // the next click puts place_kind (a shape: shape_tool) there, then back to select
 } CanvasTool;
 
 #define PEN_MAX_POINTS 4096
@@ -258,6 +261,49 @@ struct HoverRef {
 	s32 node;  // owning node (section, member), the node itself for HOVER_NODE, -1 for edges
 };
 
+// NOTE: one popup menu at a time: the right click menu on the canvas, the pick list of a choice
+// field (kind, shape, line ends ...), the color swatches of a color field
+typedef enum MenuAction {
+	MENU_NONE,        // a header or a separator
+	MENU_FN,          // value = MenuFn
+	MENU_PREFILL,     // opens the command bar with text typed
+	MENU_COMMAND,     // runs text as a command
+	MENU_CHOICE,      // the field (menu.field) of menu.target gets value
+	MENU_COLOR,       // the color field gets color
+	MENU_CUSTOM_COLOR,// types a #rrggbb for the color field
+} MenuAction;
+
+typedef enum MenuFn {
+	FN_RENAME, FN_DELETE, FN_DUPLICATE, FN_COPY, FN_PASTE, FN_OPEN_SOURCE, FN_SET_LINK, FN_DOC,
+	FN_ADD_NODE, FN_ADD_SHAPE, FN_ADD_TEXT, FN_ADD_ENTITY, FN_SELECT_ALL, FN_FIT, FN_REVERSE,
+	FN_EDIT_LABEL, FN_TOOL_LINE, FN_TOOL_PEN, FN_STRAIGHTEN, FN_FRONT, FN_BACK, FN_PLACE_SHAPE, FN_LABEL_RESET,
+} MenuFn;
+
+typedef struct MenuItem MenuItem;
+struct MenuItem {
+	char label[48];
+	char key[24];     // the shortcut, shown on the right
+	char text[64];    // MENU_PREFILL / MENU_COMMAND
+	u32  action;      // MenuAction
+	s32  value;
+	u32  color;       // swatch (MENU_COLOR), 0 none
+	b32  checked;     // the current value of a pick list
+};
+
+#define MENU_MAX_ITEMS 40
+
+typedef struct Menu Menu;
+struct Menu {
+	f32      x, y;    // where it opened (screen)
+	f32      wx, wy;  // the world point under it (adds go there)
+	u32      field;   // MENU_CHOICE / MENU_COLOR: InspField
+	s32      target;  // node / edge index
+	u32      count;
+	s32      cursor;
+	MenuItem items[MENU_MAX_ITEMS];
+	Rect     rect;    // last drawn
+};
+
 typedef struct SearchResult SearchResult;
 struct SearchResult {
 	u32 kind; // 0 = node, 1 = edge, 2 = member
@@ -297,6 +343,9 @@ struct App {
 	b32 pan_to_active;
 	HoverRef hover;      // last frame's, what views highlight
 	HoverRef hover_next; // filled while this frame draws
+	b32      hover_from_source, hover_next_from_source; // the hover is a source view line
+	u64      hover_since_ns;     // when hover last changed
+	b32      hover_scrolled;     // the source view already scrolled to this hover
 
 	//- canvas interaction state
 	CanvasDragMode canvas_drag;
@@ -327,11 +376,23 @@ struct App {
 	b32            canvas_drag_narrow;
 	b32            canvas_drag_guided_x, canvas_drag_guided_y;
 	f32            canvas_drag_applied_x, canvas_drag_applied_y;
-	f32            canvas_drag_grab_x, canvas_drag_grab_y; // resize: handle offset from the mouse
+	f32            canvas_drag_grab_x, canvas_drag_grab_y; // resize: where the press was (world)
+	u32            resize_edges;      // resize: which sides move, 1 left 2 right 4 top 8 bottom
+	f32            resize_x0, resize_y0, resize_x1, resize_y1; // resize: the box when it started
 	u8             canvas_marquee_base[DIAGRAM_MAX_NODES]; // shift+marquee adds to this selection
 	u32            canvas_tool;       // CanvasTool
+	Rect           label_rects[DIAGRAM_MAX_EDGES]; // each edge's label on screen, last frame (0 size: none)
+	s32            label_rects_view;  // the canvas they belong to
+	Rect           label_placed[256]; // labels placed this frame on this canvas, so the next one avoids them
+	u32            label_placed_count;
 	u32            shape_tool;        // NodeShape that s adds (the last one used)
-	b32            canvas_connect_right; // the connect drag started with the right button (a click opens the link)
+	u32            place_kind;        // TOOL_PLACE: NodeKind (NODE_SHAPE: shape_tool, text: place_text)
+	b32            place_text;
+	u32            add_kind;          // NodeKind a double click adds (the last kind added; NODE_SHAPE: shape_tool)
+	s32            edit_new_node;     // the node the running rename just created: esc takes it back
+	u64            new_armed_ns;      // ctrl+n with unsaved edits: a second one within a few seconds discards
+	b32            canvas_connect_right; // the connect drag started with the right button (a click opens the menu)
+	s32            canvas_press_edge;    // the edge under a right press on no node (its click opens the edge menu)
 	s32            line_start_node;   // line tool: the node under the press, -1 = a loose end
 	f32            line_start_x, line_start_y;
 	Vec2f          pen_points[PEN_MAX_POINTS];
@@ -381,6 +442,9 @@ struct App {
 	b32            edit_inline; // drawn inside the floating inspector's row instead of the modal box
 	b32            edit_drawn;  // the card drew the inline field this frame (else draw_overlay falls back)
 
+	Menu           menu;
+	f32            anchor_x, anchor_y; // under the focused table's cursor row: where a pick list opens
+
 	//- documentation editor, clipboard, png export
 	DocEditor      doc;
 	char          *clip;           // the yank register (DSL text), malloc'd
@@ -397,6 +461,11 @@ struct App {
 	b32  card_focused;   // keys go to the card: enter on the canvas, esc / tab leave
 	u32  card_target;    // node + 1, or (edge + 1) | CARD_EDGE_BIT. a change resets the cursor
 	u32  card_dismissed; // target closed with the x, stays closed until the selection changes
+	b32  card_moved;     // dragged by its header: it sits at the anchor plus card_off until the selection changes
+	f32  card_off_x, card_off_y;
+	b32  card_dragging;
+	f32  card_anchor_x, card_anchor_y; // this frame's anchor corner (the offset is from it)
+	f32  card_grab_x, card_grab_y;
 
 	//- panel & column mouse state
 	s32 column_drag_view;

@@ -13,7 +13,7 @@ struct EdgePath {
 	// tangents (unit vectors pointing into endpoints)
 	Vec2f src_dir;      // outgoing unit vector from src
 	Vec2f dst_dir;      // incoming unit vector into dst (pointing toward dst)
-	Vec2f label_pos;
+	Vec2f label_pos;    // where the label goes (moved by hand: plus the edge's label offset)
 	Vec2f src_mult_pos;
 	Vec2f dst_mult_pos;
 	Rect  bounds;

@@ -9,6 +9,7 @@ typedef enum VulkanSurfaceKind {
 	VK_SURFACE_SOURCE_XLIB,    // a = Display,    b = Window (as a pointer sized integer)
 	VK_SURFACE_SOURCE_WIN32,   // a = HINSTANCE,  b = HWND
 	VK_SURFACE_SOURCE_METAL,   // a = CAMetalLayer
+	VK_SURFACE_SOURCE_NONE,    // no window: render into an offscreen image (png export without a display)
 } VulkanSurfaceKind;
 
 typedef struct VulkanSurfaceSource VulkanSurfaceSource;

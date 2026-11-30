@@ -61,13 +61,16 @@ internal void app_parse_args(AppArgs *args, int argc, char **argv)
 			snprintf(args->export_any, sizeof(args->export_any), "%s", value);
 		} else if(arg_value(arg, "--set", &value) && value) {
 			if(args->set_count < ArrayCount(args->sets)) args->sets[args->set_count++] = (char *)value;
+		} else if(!strcmp(arg, "--version") || !strcmp(arg, "-v")) {
+			printf("design-it %s\n", DESIGN_IT_VERSION);
+			exit(0);
 		} else if(arg_value(arg, "--manual", &value)) {
 			fwrite(design_help_text, 1, (size_t)(design_help_text_end - design_help_text), stdout);
 			exit(0);
 		} else if(arg[0] != '-') {
 			snprintf(args->open_file, sizeof(args->open_file), "%s", arg);
 		} else {
-			printf("usage: design-it [file.dit|file.dit.txt] [options]\n"
+			printf("design-it " DESIGN_IT_VERSION "\nusage: design-it [file.dit|file.dit.txt] [options]\n"
 			       "  --template=<name>    arch | ecs | microservices | compiler | uml | stress\n"
 			       "  --scan=<path>        scan C/C++ headers into a live interactive UML diagram\n"
 			       "  --export-svg=<out>   export diagram to themed vector SVG and exit\n"
@@ -605,6 +608,8 @@ internal int app_run(App *app)
 	app->canvas_hover_view  = -1;
 	app->shape_tool         = SHAPE_ROUNDED;
 	app->line_start_node    = -1;
+	app->edit_new_node      = -1;
+	app->add_kind           = NODE_STRUCT;
 	app->canvas_near_node   = -1;
 	app->canvas_hover_marker = -1;
 	app->canvas_drag_edge   = -1;
@@ -614,6 +619,7 @@ internal int app_run(App *app)
 	settings_default(&app->settings);
 	ui_layout_default(&app->layout);
 	app_load_state(app);
+	command_history_load(app);
 
 	for(u32 i = 0; i < app->args.set_count; ++i) {
 		settings_set(&app->settings, app->args.sets[i]);
@@ -642,6 +648,31 @@ internal int app_run(App *app)
 	// Reset canvas fit pending when loading a fresh diagram from CLI
 	for(u32 i = 0; i < UI_MAX_VIEWS; ++i) {
 		if(app->layout.views[i].kind == VIEW_CANVAS) app->layout.views[i].cam_fit_pending = true;
+	}
+
+	// NOTE: --export=x.png renders offscreen: no window, no display needed (ssh, ci). if the gpu can't do
+	// that, the export falls back to a window below
+	if(app->args.export_any[0] && path_has_extension(app->args.export_any, ".png") && font_init(arena, &app->fonts)) {
+		draw_init(arena, &app->draw);
+		app->width = 1024; app->height = 1024; app->scale = 1; app->ui_scale = 1.0f;
+		VulkanSurfaceSource none = {VK_SURFACE_SOURCE_NONE, NULL, NULL};
+		if(vk_init(&app->renderer, none, 2048, 2048)) {
+			png_export_begin(app, app->args.export_any, app->args.export_arg[0] ? (f32)atof(app->args.export_arg) : 2.0f);
+			app->png.quit_after = true;
+			if(app->png.state == PNG_IDLE) printf("%s\n", app->message);
+			PlatformInput none_input = {};
+			for(u32 guard = 0; guard < 100000 && !app->quit && app->png.state != PNG_IDLE; ++guard) {
+				DrawInstance *mapped = vk_frame_begin(&app->renderer);
+				app->draw.instances  = mapped ? mapped : app->draw.own;
+				ui_frame(app, &none_input);
+				if(!vk_render(&app->renderer, &app->draw, &app->fonts, app->settings.colors[UI_COLOR_BG])) break;
+				png_export_collect(app);
+			}
+			vk_shutdown(&app->renderer);
+			return app->png.result[0] && !strncmp(app->png.result, "exported", 8) ? 0 : 1;
+		}
+		Log("offscreen rendering unavailable (%s), exporting through a window", vk_loader_error);
+		MemSetZero(&app->renderer, sizeof(app->renderer));
 	}
 
 	WindowParams params = {};
