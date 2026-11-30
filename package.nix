@@ -3,7 +3,7 @@
 #   nix flake update design-it --flake ~/dotfiles/nixos
 #   sudo nixos-rebuild switch --flake ~/dotfiles/nixos#como
 { lib, stdenv, pkg-config, wayland-scanner, mold, glibc, patchelf
-, wayland, libX11, libxkbcommon, freetype, harfbuzz, vulkan-loader }:
+, wayland, libX11, libXi, libxkbcommon, freetype, harfbuzz, vulkan-loader }:
 
 stdenv.mkDerivation {
   pname = "design-it";
@@ -40,10 +40,11 @@ stdenv.mkDerivation {
     runHook postInstall
   '';
 
-  # NOTE: vulkan is dlopen'd, so it's not in DT_NEEDED and fixup's rpath shrinking would drop it.
-  # added after fixup. the gpu driver (icd) itself comes from /run/opengl-driver.
+  # NOTE: vulkan and libXi (x11 smooth scrolling) are dlopen'd, so they're not in DT_NEEDED and
+  # fixup's rpath shrinking would drop them. added after fixup. the gpu driver (icd) itself comes
+  # from /run/opengl-driver.
   postFixup = ''
-    patchelf --add-rpath ${lib.makeLibraryPath [ vulkan-loader ]} $out/bin/design-it
+    patchelf --add-rpath ${lib.makeLibraryPath [ vulkan-loader libXi ]} $out/bin/design-it
   '';
 
   meta = {

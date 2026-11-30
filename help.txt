@@ -233,7 +233,11 @@ CONTENTS
   Middle drag, or right
   drag on empty space        pan
   Wheel / two finger swipe   scroll: up and down moves vertically,
-                             sideways (or Shift + wheel) horizontally
+                             sideways (or Shift + wheel) horizontally.
+                             On a touchpad the diagram follows the
+                             fingers (a bit faster), a flick (or a fast drag
+                             pan) keeps gliding after you let go; any
+                             click, key or new swipe stops it
   Ctrl + wheel / pinch       zoom toward the cursor
                              (:set wheel zooms=on makes the plain wheel
                              zoom again, then Ctrl + wheel scrolls)
@@ -255,7 +259,8 @@ CONTENTS
   Ctrl+a              select all
   Ctrl+d              duplicate the selection (with the edges between)
   Ctrl+s              save;  Ctrl+Shift+s save as
-  Ctrl+o / Ctrl+n     open a file / a new diagram (a second Ctrl+n
+  Ctrl+o / Ctrl+n     open a file (the desktop's open dialog, else the
+                      command bar) / a new diagram (a second Ctrl+n
                       discards unsaved edits, u brings them back)
   Ctrl+e              export
   + / -               zoom in / out
@@ -599,8 +604,12 @@ CONTENTS
   :e [file] / :e! / :revert      reload the open file (or open one)
   :export <file> [opt]           .svg .png [scale] .mmd [style] .md .puml
   :doc                           edit the documentation (21)
-  :link <path:line | url>        set the node's source link
+  :link <path:line | url>        set the node's source link (Tab completes
+                                 files in its repo, letters in order)
   :browse / :src                 open the link online / in the editor
+  :clone [url [ref]]             fetch the selected node's repo, then link
+                                 what it finds (21)
+  :relink                        look for source links in it again
   :repo <url> [ref] | detect     where links open online
   :root <path>                   local checkout the links start from
   :copy / :paste                 clipboard (22)
@@ -778,6 +787,18 @@ CONTENTS
   https:// url). Set one with :link, or "source link" in the inspector.
   A node with a link shows the link mark (an arrow out of a box).
 
+  Setting the link from the inspector, the docs view or the right click
+  menu lists the files under the link root (see :root below; git ls-files
+  in a checkout, so ignored files stay out). Type any part of a path, the
+  letters in order are enough ("mrgq" finds merge_queue.rs):
+
+    up / down, wheel   pick a file      tab     put it in the box
+    click, enter       link it          :42     after the path: the line
+
+  The line you type stays when you pick a file. A url, or a path outside
+  the root, is linked as typed; an absolute path inside the root is stored
+  relative to it.
+
     gx, :browse, click the mark   open it online
     gf, :src                      open the file in your editor
 
@@ -790,6 +811,31 @@ CONTENTS
 
   Right click the node: "Open source in editor" is the first item of its
   menu. In the outline a right click opens it right away.
+
+  Repos per node: a node can have its own repo (inspector "repo", the
+  right click menu, or :clone <url> [ref] with it selected). Its link and
+  the links of everything inside it then go to that repo, online and
+  locally, instead of the diagram's:
+
+    system "Fir" id=fir repo="https://github.com/autumn-scm/fir" { ... }
+
+  A repo node without a link of its own opens the repo itself. :clone
+  fetches the repo in the background into ~/.cache/design-it/repos/<host>/
+  <path> (the diagram file never holds a machine's path; everyone opening
+  it clones to their own cache), or updates it when it is already there.
+  It never asks for a password: an https url that needs one is tried over
+  ssh. Then it looks inside for code that defines what the nodes in that
+  repo are called: a struct, class, enum, trait, interface, type, module
+  or function (any language), else a file or folder of that name.
+  "Merge queue" finds MergeQueue, merge_queue or merge-queue. The results
+  come as a list to check before anything is linked:
+
+    space, click   check / uncheck      a       all / none
+    e, Tab         pick a file instead  enter   link the checked ones
+
+  A single clear match is checked already; a tie is not (it says how many
+  more places matched, e picks). A link set by hand is never replaced.
+  :relink looks again after the code changed.
 
   Locally, links start from :root when set (absolute, or relative to the
   diagram file), otherwise from the git checkout around the diagram file.

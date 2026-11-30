@@ -487,7 +487,7 @@ typedef enum ProfileMetric {
 	PM_SECTION_THREADS, PM_THREAD,
 	PM_SECTION_PROCESS, PM_CPU, PM_FAULTS, PM_SWITCHES,
 	PM_SECTION_GPU, PM_GPU_MEMORY, PM_GPU_SWAPCHAIN,
-	PM_SECTION_FONTS, PM_FONT_GLYPHS, PM_FONT_RUNS, PM_FONT_ATLAS,
+	PM_SECTION_FONTS, PM_FONT_GLYPHS, PM_FONT_RUNS, PM_FONT_ATLAS, PM_FONT_WORK, PM_FONT_TIME,
 	PM_SECTION_DIAGRAM, PM_DIA_NODES, PM_DIA_EDGES, PM_DIA_MEMBERS, PM_DIA_LAYOUT, PM_DIA_UNDO,
 	PM_COUNT,
 } ProfileMetric;
@@ -500,7 +500,7 @@ global_variable const char *profile_labels[PM_COUNT] = {
 	"threads and stacks", "",
 	"process", "cpu", "page faults", "context switches",
 	"gpu", "allocated by us", "swapchain",
-	"fonts", "glyph cache", "shaped text cache", "atlas",
+	"fonts", "glyph cache", "shaped text cache", "atlas", "work since start", "time since start",
 	"diagram", "nodes", "edges", "sections / members", "last auto-layout", "undo history",
 };
 
@@ -736,6 +736,8 @@ internal b32 hover_links_edge(App *app, s32 edge)
 
 #include "app_features.cpp"
 #include "app_canvas.cpp"
+#include "app_link_picker.cpp"
+#include "app_repo.cpp"
 
 //- watch-style table rows & columns
 
@@ -811,6 +813,7 @@ typedef enum InspField {
 	INSP_E_COLOR,
 	// docs & links (appended so the old values keep their numbers)
 	INSP_N_LINK,
+	INSP_N_REPO,
 	INSP_N_DOC,
 	INSP_E_DOC,
 	INSP_E_BENDS,
@@ -999,6 +1002,7 @@ internal u32 view_rows(App *app, View *view, Row *out, u32 max)
 				out[count++] = Row{INSP_N_NOTE,      (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_DOC,       (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_LINK,      (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
+				out[count++] = Row{INSP_N_REPO,      (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_POS,       (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_COLLAPSED, (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
 				out[count++] = Row{INSP_N_PINNED,    (u32)app->active_node, ROW_INSP_FIELD, 0, 0, 0};
@@ -1288,10 +1292,10 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 				case DOC_FIELD_LINK:    out->text[0] = dia->nodes[index].link[0] ? ui_format(arena, "link  %s", dia->nodes[index].link) : str8((char *)"link  -   (enter: set one, e.g. src/file.c:42)"); out->dim = !dia->nodes[index].link[0]; break;
 				case DOC_FIELD_URL: {
 					char url[1024];
-					if(diagram_link_url(dia, dia->nodes[index].link, url, sizeof(url))) out->text[0] = ui_format(arena, "  ->  %s", url);
+					if(diagram_node_link_url(dia, index, url, sizeof(url))) out->text[0] = ui_format(arena, "  ->  %s", url);
 					else {
 						char path[1024]; u32 line = 0;
-						diagram_link_local(dia, dia->nodes[index].link, path, sizeof(path), &line);
+						diagram_node_link_local(dia, index, path, sizeof(path), &line);
 						out->text[0] = ui_format(arena, "  ->  %s%s", path, file_exists(path) ? "" : "   (missing)");
 					}
 					out->dim = true;
@@ -1414,6 +1418,27 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 					out->text[0] = str8("source link");
 					out->text[1] = str8(n->link[0] ? n->link : "-");
 					out->text[2] = str8(n->link[0] ? "enter  gx gf" : "enter");
+				} break;
+				case INSP_N_REPO: {
+					DiagramNode *n     = &dia->nodes[row->b];
+					s32          owner = diagram_node_repo_owner(dia, (s32)row->b);
+					out->text[0] = str8("repo");
+					if(n->repo[0]) {
+						char dir[1024];
+						diagram_clone_dir(n->repo, dir, sizeof(dir));
+						char git[1100];
+						snprintf(git, sizeof(git), "%s/.git", dir);
+						out->text[1] = ui_format(arena, "%s%s%s%s", n->repo, n->repo_ref[0] ? " @ " : "", n->repo_ref, file_exists(git) || file_exists(dir) ? "" : "  (not cloned)");
+						out->text[2] = str8("enter  :clone");
+					} else if(owner >= 0) {
+						out->text[1] = ui_format(arena, "from %s", dia->nodes[owner].name);
+						out->dim     = true;
+						out->text[2] = str8("enter");
+					} else {
+						out->text[1] = str8(dia->repo[0] ? "the diagram's" : "-");
+						out->dim     = true;
+						out->text[2] = str8("enter");
+					}
 				} break;
 				case INSP_N_DOC: {
 					String8 doc = diagram_doc(dia, dia->nodes[row->b].doc_off, dia->nodes[row->b].doc_len);
@@ -1540,6 +1565,16 @@ internal void view_cells(App *app, View *view, Row *row, Cells *out, Arena *aren
 				case PM_FONT_GLYPHS:   out->text[1] = ui_format(arena, "%u / %u", app->fonts.glyph_count, (u32)FONT_GLYPH_SLOTS); out->text[2] = ui_format(arena, "%u faces", app->fonts.face_count); break;
 				case PM_FONT_RUNS:     out->text[1] = ui_format(arena, "%u / %u", app->fonts.run_count, (u32)FONT_RUN_SLOTS); break;
 				case PM_FONT_ATLAS:    out->text[1] = ui_format(arena, "%u%% full", (app->fonts.shelf_y * 100) / FONT_ATLAS_SIZE); out->text[2] = ui_format(arena, "%ux%u R8", (u32)FONT_ATLAS_SIZE, (u32)FONT_ATLAS_SIZE); break;
+				case PM_FONT_WORK: {
+					FontStats *fs = &app->fonts.stats;
+					out->text[1] = ui_format(arena, "%llu faces  %llu glyphs  %llu runs", (unsigned long long)fs->faces_created, (unsigned long long)fs->glyphs_rasterized, (unsigned long long)fs->runs_shaped);
+					out->text[2] = ui_format(arena, "%llu wipes  %llu atlas resets", (unsigned long long)fs->face_drops, (unsigned long long)fs->atlas_resets);
+				} break;
+				case PM_FONT_TIME: {
+					FontStats *fs = &app->fonts.stats;
+					out->text[1] = ui_format(arena, "%.1f ms", (f64)(fs->ns_faces + fs->ns_raster + fs->ns_shape) / 1e6);
+					out->text[2] = ui_format(arena, "faces %.1f  raster %.1f  shape %.1f", (f64)fs->ns_faces / 1e6, (f64)fs->ns_raster / 1e6, (f64)fs->ns_shape / 1e6);
+				} break;
 				case PM_DIA_NODES:     out->text[1] = ui_format(arena, "%u live (%u visible)", dia->live_nodes, dia->visible_nodes); out->text[2] = ui_format(arena, "cap %u", dia->node_cap); break;
 				case PM_DIA_EDGES:     out->text[1] = ui_format(arena, "%u live (%u visible)", dia->live_edges, dia->visible_edges); out->text[2] = ui_format(arena, "cap %u", dia->edge_cap); break;
 				case PM_DIA_MEMBERS:   out->text[1] = ui_format(arena, "%u sec / %u mem", dia->section_count, dia->member_count); break;
@@ -1646,6 +1681,12 @@ internal void start_edit(App *app, EditTargetKind kind, s32 index, const char *i
 		app->input[app->input_size] = 0;
 	}
 	app->input_cursor   = app->input_size;
+	// NOTE: a source link gets the file picker, which needs the modal box (the card's row is one line)
+	app->link_picker.active = false;
+	if(kind == EDIT_NODE_LINK) {
+		app->edit_inline = false;
+		link_picker_open(app);
+	}
 }
 
 // NOTE: esc on the name of something just added (a, s, t, double click) takes the add back: one
@@ -1672,10 +1713,26 @@ internal void edit_accept_one(App *app)
 	text[app->input_size] = 0;
 
 	switch(app->edit_kind) {
+		case EDIT_NODE_REPO:
+			if(app->edit_index >= 0 && dia->nodes[app->edit_index].alive) {
+				DiagramNode *n = &dia->nodes[app->edit_index];
+				char url[256] = {}, ref[64] = {};
+				const char *rest = dsl_read_quoted(dsl_skip_ws(text), url, sizeof(url));
+				dsl_read_quoted(rest, ref, sizeof(ref));
+				diagram_push_undo(dia);
+				snprintf(n->repo, sizeof(n->repo), "%s", url);
+				snprintf(n->repo_ref, sizeof(n->repo_ref), "%s", ref);
+				dia->dirty = true;
+				++dia->version;
+				if(url[0]) app_message(app, "repo: %s  (:clone fetches it, then links what it finds)", url);
+			}
+			break;
 		case EDIT_NODE_LINK:
 			if(app->edit_index >= 0 && dia->nodes[app->edit_index].alive) {
+				char link[DIAGRAM_LINK_SIZE];
+				link_picker_resolve(app, text, link, sizeof(link));
 				diagram_push_undo(dia);
-				snprintf(dia->nodes[app->edit_index].link, sizeof(dia->nodes[app->edit_index].link), "%s", dsl_skip_ws(text));
+				snprintf(dia->nodes[app->edit_index].link, sizeof(dia->nodes[app->edit_index].link), "%s", link);
 				dia->dirty = true;
 				++dia->version;
 			}
@@ -2095,6 +2152,11 @@ internal void menu_open_canvas(App *app, f32 x, f32 y, f32 wx, f32 wy, s32 node,
 		if(!node_kind_is_drawing(n->kind)) {
 			menu_add(app, n->doc_len ? "Edit documentation" : "Add documentation", ":doc", MENU_FN, FN_DOC);
 			menu_add(app, n->link[0] ? "Change source link" : "Set source link...", ":link", MENU_FN, FN_SET_LINK);
+			if(diagram_node_repo_owner(dia, node) >= 0) {
+				menu_add(app, n->repo[0] ? "Clone / update repo" : "Clone / update the repo it's in", ":clone", MENU_FN, FN_CLONE);
+				menu_add(app, "Find source links again", ":relink", MENU_FN, FN_RELINK);
+			}
+			if(!n->repo[0]) menu_add(app, "Set repo...", "", MENU_FN, FN_SET_REPO);
 		}
 		menu_separator(app);
 		menu_add(app, "Duplicate", "Ctrl+d", MENU_FN, FN_DUPLICATE);
@@ -2287,6 +2349,9 @@ internal void menu_run(App *app, MenuItem *it)
 			case FN_PASTE:       app_paste(app, true, m->wx, m->wy); break;
 			case FN_OPEN_SOURCE: if(node >= 0) app_open_link(app, node, false); break;
 			case FN_SET_LINK:    if(node >= 0) start_edit(app, EDIT_NODE_LINK, node, dia->nodes[node].link); break;
+			case FN_CLONE:       if(node >= 0) { app->active_node = node; repo_clone(app, NULL); } break;
+			case FN_RELINK:      if(node >= 0) { app->active_node = node; repo_relink(app); } break;
+			case FN_SET_REPO:    if(node >= 0) start_edit(app, EDIT_NODE_REPO, node, dia->nodes[node].repo); break;
 			case FN_DOC:         if(node >= 0) doc_edit_open(app, DOC_TARGET_NODE, node); else if(edge >= 0) doc_edit_open(app, DOC_TARGET_EDGE, edge); break;
 			case FN_ADD_NODE:    canvas_add_node_at(app, m->wx, m->wy); break;
 			case FN_ADD_SHAPE:   canvas_add_shape_at(app, m->wx, m->wy, app->shape_tool, ""); break;
@@ -2512,6 +2577,12 @@ internal void view_activate(App *app, View *view, Row *row)
 					start_edit(app, EDIT_EDGE_WIDTH, (s32)row->b, num);
 				} break;
 				case INSP_N_LINK:      start_edit(app, EDIT_NODE_LINK, (s32)row->b, dia->nodes[row->b].link); break;
+				case INSP_N_REPO: {
+					char cur[256];
+					DiagramNode *rn = &dia->nodes[row->b];
+					snprintf(cur, sizeof(cur), "%s%s%s", rn->repo, rn->repo_ref[0] ? " " : "", rn->repo_ref);
+					start_edit(app, EDIT_NODE_REPO, (s32)row->b, cur);
+				} break;
 				case INSP_N_DOC:       doc_edit_open(app, DOC_TARGET_NODE, (s32)row->b); break;
 				case INSP_E_DOC:       doc_edit_open(app, DOC_TARGET_EDGE, (s32)row->b); break;
 				case INSP_DOC:         doc_edit_open(app, DOC_TARGET_DIAGRAM, -1); break;
@@ -2660,7 +2731,11 @@ internal b32 card_place(App *app, PlatformInput *input, s32 view_index, View *vi
 	b32 moved    = fabsf(input->mouse_x - app->canvas_press_x) > 3.0f || fabsf(input->mouse_y - app->canvas_press_y) > 3.0f;
 	b32 dragging = app->canvas_drag != CANVAS_DRAG_NONE && app->canvas_drag != CANVAS_DRAG_PAN &&
 	               app->canvas_drag_view == view_index && moved;
-	b32 show     = ui_theme.floating_inspector && target && app->card_dismissed != target && !dragging &&
+	// NOTE: one window at a time: a right click selects and opens its menu, a double click selects
+	// and opens the rename box, a doc marker selects and opens the doc editor. the card waits until
+	// that closes, it only stays up for its own inline edit
+	b32 other    = app->overlay != UI_OVERLAY_NONE && !(app->overlay == UI_OVERLAY_EDIT && app->edit_inline);
+	b32 show     = ui_theme.floating_inspector && target && app->card_dismissed != target && !dragging && !other &&
 	               rect_w(rect) >= 360.0f && rect_h(rect) >= 200.0f;
 
 	//- anchor: the node's screen box, or the edge's label point
@@ -2834,7 +2909,7 @@ internal void card_draw(App *app, PlatformInput *input, s32 panel, Rect canvas, 
 	//- rows
 	f32 view_h = Max(rect_h(body), 1.0f);
 	cv->visible_rows = (u32)Max(floorf(view_h / row_h), 1.0f);
-	if(over && input->scroll_y != 0.0f) cv->scroll.target += input->scroll_y * row_h * (f32)ui_theme.scroll_lines;
+	if(over && !app->scroll_capture && input->scroll_y != 0.0f) cv->scroll.target += input->scroll_y * row_h * (f32)ui_theme.scroll_lines;
 
 	// follow the row being edited (a member just added with 'a' sits at the end of its section)
 	if(editing) {
@@ -3615,7 +3690,7 @@ internal void draw_panels(App *app, PlatformInput *input)
 	if(cursor == PLATFORM_CURSOR_DEFAULT) cursor = (app->canvas_cursor != PLATFORM_CURSOR_DEFAULT) ? app->canvas_cursor : app->table_cursor;
 	if(app->cursor_shape != cursor) {
 		app->cursor_shape = cursor;
-		PlatformWindowSetCursor(app->window, (PlatformCursor)cursor);
+		if(app->window) PlatformWindowSetCursor(app->window, (PlatformCursor)cursor);
 	}
 }
 
@@ -3624,8 +3699,9 @@ internal void draw_panels(App *app, PlatformInput *input)
 internal void search_update(App *app)
 {
 	Diagram *dia = app->diagram;
-	app->result_count  = 0;
-	app->result_cursor = 0;
+	app->result_count   = 0;
+	app->result_cursor  = 0;
+	app->complete_first = 0;
 	if(app->input_size == 0) return;
 
 	for(u32 i = 0; i < dia->node_count && app->result_count < UI_MAX_RESULTS; ++i) {
@@ -3703,7 +3779,7 @@ global_variable const CommandDesc ui_commands[] = {
 	{"q!",      "",                       "quit, dropping unsaved edits (a copy is kept for :recover)", 0},
 	{"recover", "",                       "bring back the unsaved edits of the last session", 0},
 	{"messages","",                       "the message history",                          0},
-	{"open",    "<file>",                 "open .dit / .dit.txt / .mmd / .puml (or scan a folder)", 1},
+	{"open",    "[file]",                 "open .dit / .dit.txt / .mmd / .puml (or scan a folder); no file: the open dialog (Ctrl+o)", 0},
 	{"e",       "[file]",                 "reload the open file (refuses with unsaved edits), or open one", 2},
 	{"e!",      "",                       "revert: reload the open file, dropping edits (u undoes)", 0},
 	{"revert",  "",                       "same as :e!",                                  0},
@@ -3714,6 +3790,8 @@ global_variable const CommandDesc ui_commands[] = {
 	{"browse",  "",                       "open the selected node's link online (gx)",    0},
 	{"src",     "",                       "open the selected node's file in the editor (gf)", 0},
 	{"repo",    "<url [ref]|detect|clear>", "where links open online (github / gitlab / ...)", 2},
+	{"clone",   "[url [ref]]",            "fetch the selected node's repo, then link what it finds", 0},
+	{"relink",  "",                       "look for source links again in the selected node's repo", 0},
 	{"root",    "<path>",                 "local checkout the links are relative to",     1},
 	{"copy",    "",                       "copy the selection (yy, Ctrl+C)",              0},
 	{"paste",   "",                       "paste at the view centre (p, Ctrl+V)",         0},
@@ -3856,6 +3934,22 @@ internal void completions_add_paths(Arena *arena, CompletionList *out, const cha
 			--j;
 		}
 		out->items[j] = c;
+	}
+}
+
+// NOTE: :link completes from the same list. typed after it keeps its :line
+internal void link_picker_complete(App *app, Arena *arena, CompletionList *out, const char *arg, u32 alen, u32 from)
+{
+	LinkPicker *lp = &app->link_picker;
+	if(app->active_node < 0) return;
+	for(u32 i = 0; i + 2 < alen; ++i) if(arg[i] == ':' && arg[i + 1] == '/' && arg[i + 2] == '/') return; // a url
+	link_picker_load(app, app->active_node);
+	link_picker_match(lp, arg, alen);
+	u32 split = link_query_split(arg, alen);
+	for(u32 i = 0; i < lp->match_count && out->count < UI_MAX_COMPLETIONS; ++i) {
+		const char *path = lp->pool + lp->files[lp->matches[i]];
+		String8     text = ui_format(arena, "%s%.*s", path, (int)(alen - split), arg + split);
+		out->items[out->count++] = Completion{text, str8((char *)"file"), from, 0, 0, 0};
 	}
 }
 
@@ -4006,6 +4100,8 @@ internal u32 command_completions_for(App *app, Arena *arena, const char *in, u32
 		}
 		for(u32 i = 0; i < n; ++i) for(char *c = (char *)names[i]; *c; ++c) *c = ascii_lower(*c);
 		completions_add(out, names, NULL, n, arg, alen, arg_from, 0);
+	} else if(CMD_IS("link")) {
+		link_picker_complete(app, arena, out, arg, alen, arg_from);
 	} else if(CMD_IS("open") || CMD_IS("import") || CMD_IS("scan") || CMD_IS("e") || CMD_IS("save") || CMD_IS("w") ||
 	          CMD_IS("wq") || CMD_IS("export") || CMD_IS("root")) {
 		b32 has_space = false;
@@ -4440,7 +4536,7 @@ internal void app_update_title(App *app)
 	snprintf(title, sizeof(title), "%.*s - design-it", (int)label.size, (char *)label.data);
 	if(strcmp(title, app->title_last) != 0) {
 		snprintf(app->title_last, sizeof(app->title_last), "%s", title);
-		PlatformWindowSetTitle(app->window, title);
+		if(app->window) PlatformWindowSetTitle(app->window, title);
 	}
 	scratch_end(&scratch);
 }
@@ -4731,6 +4827,12 @@ internal void command_run(App *app)
 			++dia->version;
 			app_message(app, arg && arg[0] ? "link: %s" : "link cleared", arg ? arg : "");
 		}
+	} else if(!strcmp(text, "clone")) {
+		repo_clone(app, arg);
+	} else if(!strcmp(text, "relink")) {
+		repo_relink(app);
+	} else if(!strcmp(text, "open") && (!arg || !arg[0])) {
+		app_open_file_dialog(app);
 	} else if(!strcmp(text, "browse")) {
 		app_open_link(app, app->active_node, true);
 	} else if(!strcmp(text, "src")) {
@@ -4860,7 +4962,7 @@ internal void command_run(App *app)
 }
 
 // NOTE: :messages, oldest at the top, newest at the bottom, as many as fit
-internal void messages_draw(App *app, Rect window)
+internal void messages_draw(App *app, PlatformInput *input, Rect window)
 {
 	DrawList   *d     = &app->draw;
 	FontSystem *fonts = &app->fonts;
@@ -4877,7 +4979,7 @@ internal void messages_draw(App *app, Rect window)
 	draw_rect(d, box, COLOR_TAB_ACTIVE, 0);
 	draw_border(d, box, COLOR_FOCUS_EDGE, 0, 1);
 	f32 base = ui_baseline(app, FONT_MONO, UI_FONT_SMALL, box.y0, 32);
-	draw_text(d, fonts, FONT_MONO, UI_FONT_SMALL, box.x0 + 14, base, str8("messages  (esc closes)"), COLOR_TEXT_DIM);
+	draw_text(d, fonts, FONT_MONO, UI_FONT_SMALL, box.x0 + 14, base, str8("messages  (esc or tap outside closes)"), COLOR_TEXT_DIM);
 	f32 y = box.y0 + 32;
 	if(!total) draw_text(d, fonts, FONT_REGULAR, UI_FONT, box.x0 + 14, ui_baseline(app, FONT_REGULAR, UI_FONT, y, UI_ROW_H), str8("no messages yet"), COLOR_TEXT_DIM);
 	for(u32 i = 0; i < shown; ++i) {
@@ -4886,6 +4988,7 @@ internal void messages_draw(App *app, Rect window)
 		draw_text_fit(d, fonts, FONT_REGULAR, UI_FONT, box.x0 + 14, b, w - 28, str8(app->message_log[index % UI_MESSAGE_LOG]), i + 1 == shown ? COLOR_TEXT : COLOR_TEXT_DIM);
 		y += UI_ROW_H;
 	}
+	if(!app->overlay_opened && ButtonPressed(input->mouse[0]) && !ui_hovered(input, box)) app->overlay = UI_OVERLAY_NONE;
 }
 
 internal void draw_overlay(App *app, PlatformInput *input, Rect window)
@@ -4893,8 +4996,9 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 	if(app->overlay == UI_OVERLAY_NONE) return;
 	if(app->overlay == UI_OVERLAY_DOC) { doc_edit_draw(app, input, window); return; }
 	if(app->overlay == UI_OVERLAY_EDIT && app->edit_inline && app->edit_drawn) return;
-	if(app->overlay == UI_OVERLAY_MESSAGES) { messages_draw(app, window); return; }
+	if(app->overlay == UI_OVERLAY_MESSAGES) { messages_draw(app, input, window); return; }
 	if(app->overlay == UI_OVERLAY_MENU) { menu_draw(app, input, window); return; }
+	if(app->overlay == UI_OVERLAY_LINKS) { links_draw(app, input, window); return; }
 	DrawList    *d       = &app->draw;
 	FontSystem  *fonts   = &app->fonts;
 	Diagram     *dia     = app->diagram;
@@ -4914,6 +5018,9 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 		if(sp < app->input_size) usage = command_find(app->input, sp);
 	}
 	b32 footer = (app->overlay == UI_OVERLAY_COMMAND);
+	b32 picker = link_picker_visible(app);
+	u32 picks  = picker ? Min(app->link_picker.match_count, (u32)LINK_PICKER_SHOWN) : 0;
+	if(picker) { shown = picks; footer = true; }
 
 	f32  w   = Min(680.0f, rect_w(window) - 40);
 	f32  h   = 40 + (f32)shown * UI_ROW_H + (shown ? 6 : 0) + (footer ? UI_ROW_H + 4 : 0) + ((footer && usage) ? UI_ROW_H : 0);
@@ -4928,6 +5035,7 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 
 	String8 label = str8("/");
 	if(app->overlay == UI_OVERLAY_COMMAND) label = str8(":");
+	else if(picker) label = str8("link = ");
 	else if(app->overlay == UI_OVERLAY_EDIT) label = str8("edit = ");
 
 	f32 size = UI_FONT + 1;
@@ -4962,6 +5070,31 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 	}
 
 	f32 y = box.y0 + 40;
+	if(picker) {
+		LinkPicker *lp   = &app->link_picker;
+		Rect        list = {box.x0 + 4, y, box.x1 - 4, y + (f32)picks * UI_ROW_H};
+		if(picks && link_picker_draw(app, input, list, picks)) {
+			app->overlay = UI_OVERLAY_NONE;
+			edit_accept(app);
+			scratch_end(&scratch);
+			return;
+		}
+		y += (f32)picks * UI_ROW_H + (picks ? 6 : 0);
+		// footer: where the files come from, and the keys
+		Rect foot = {box.x0 + 1, y + 2, box.x1 - 1, box.y1 - 1};
+		draw_rect(d, foot, COLOR_PANEL, 0);
+		draw_rect(d, Rect{foot.x0, foot.y0, foot.x1, foot.y0 + 1}, COLOR_PANEL_EDGE, 0);
+		f32 fb = ui_baseline(app, FONT_MONO, UI_FONT_SMALL, foot.y0, rect_h(foot));
+		String8 where = lp->file_count == 0 ? ui_format(scratch.arena, "no files in %s", lp->root)
+		              : ui_format(scratch.arena, "%u%s / %u%s  in %s", lp->match_count, lp->match_count == LINK_PICKER_MAX_PICKS ? "+" : "", lp->file_count, lp->truncated ? "+" : "", lp->root);
+		const char *keys = lp->match_count ? "tab  fill    enter  link    :42  line" : "enter  link    esc  cancel";
+		String8 ks = str8((char *)keys);
+		f32     kw = font_measure(fonts, FONT_MONO, UI_FONT_SMALL, ks);
+		f32     kx = Max(foot.x1 - 13 - kw, foot.x0 + rect_w(foot) * 0.5f);
+		draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, foot.x0 + 13, fb, kx - foot.x0 - 33, where, COLOR_TEXT_FAINT);
+		draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, kx, fb, foot.x1 - 13 - kx, ks, COLOR_TEXT_DIM);
+		shown = 0;
+	}
 	if(completions) {
 		// NOTE: the list scrolls (wheel, or the highlight leaving it), the highlight stays in view
 		Rect list = {box.x0 + 4, y, box.x1 - 4, y + (f32)shown * UI_ROW_H};
@@ -5042,10 +5175,34 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 		draw_text_fit(d, fonts, FONT_MONO, UI_FONT_SMALL, kx, fb, foot.x1 - 13 - kx, ks, COLOR_TEXT_DIM);
 		shown = 0;
 	}
-	for(u32 index = 0; index < shown; ++index) {
-		SearchResult *r    = &app->results[index];
-		Rect          rect = {box.x0 + 4, y, box.x1 - 4, y + UI_ROW_H};
-		if((s32)index == app->result_cursor) draw_rect(d, rect, COLOR_SELECTED, 0);
+	if(shown) {
+		// NOTE: the results scroll (wheel, or the highlight leaving the window), the highlight stays in view
+		Rect list      = {box.x0 + 4, y, box.x1 - 4, y + (f32)shown * UI_ROW_H};
+		s32  max_first = (s32)app->result_count - (s32)shown;
+		local_persist s32 seen_search_cursor = -1;
+		if(ui_hovered(input, list) && input->scroll_y != 0.0f) {
+			app->complete_first += (input->scroll_y > 0) ? 2 : -2;
+		} else if(seen_search_cursor != app->result_cursor) {
+			if(app->result_cursor < app->complete_first) app->complete_first = app->result_cursor;
+			if(app->result_cursor >= app->complete_first + (s32)shown) app->complete_first = app->result_cursor - (s32)shown + 1;
+		}
+		seen_search_cursor  = app->result_cursor;
+		app->complete_first = Clamp(app->complete_first, 0, Max(max_first, 0));
+		if(max_first > 0) {
+			f32 track = (f32)shown * UI_ROW_H;
+			f32 th    = Max(track * (f32)shown / (f32)app->result_count, 14.0f);
+			f32 ty    = list.y0 + (track - th) * ((f32)app->complete_first / (f32)max_first);
+			draw_rect(d, Rect{box.x1 - 7, ty, box.x1 - 4, ty + th}, COLOR_TRACK, 0);
+		}
+	}
+	for(u32 row = 0; row < shown; ++row) {
+		u32           index = (u32)app->complete_first + row;
+		SearchResult *r     = &app->results[index];
+		Rect          rect  = {box.x0 + 4, y, box.x1 - 10, y + UI_ROW_H};
+		b32           cur   = (s32)index == app->result_cursor;
+		if(cur) draw_rect(d, rect, COLOR_SELECTED, 0);
+		else if(ui_hovered(input, rect)) draw_rect(d, rect, COLOR_HOVER, 0);
+		if(cur) draw_rect(d, Rect{rect.x0, rect.y0, rect.x0 + 2, rect.y1}, COLOR_ACCENT, 0);
 		if(ui_clicked(input, rect)) { search_accept(app, *r); app->overlay = UI_OVERLAY_NONE; }
 		String8 kind = str8("node"), name = str8("");
 		if(r->kind == 0) {
@@ -5062,6 +5219,11 @@ internal void draw_overlay(App *app, PlatformInput *input, Rect window)
 		draw_text(d, fonts, FONT_MONO, UI_FONT_SMALL, rect.x0 + 10, b, kind, COLOR_TEXT_FAINT);
 		draw_text_fit(d, fonts, FONT_REGULAR, UI_FONT, rect.x0 + 86, b, rect_w(rect) - 96, name, COLOR_TEXT);
 		y += UI_ROW_H;
+	}
+	// Clicking or tapping outside the modal overlay box dismisses it (essential on touch / iPadOS)
+	if(!app->overlay_opened && ButtonPressed(input->mouse[0]) && !ui_hovered(input, box)) {
+		if(app->overlay == UI_OVERLAY_EDIT) edit_accept(app);
+		app->overlay = UI_OVERLAY_NONE;
 	}
 	scratch_end(&scratch);
 }
@@ -5190,6 +5352,7 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 {
 	if(app->overlay == UI_OVERLAY_DOC) { doc_edit_keys(app, input); return; }
 	if(app->overlay == UI_OVERLAY_MENU) { menu_keys(app, input); return; }
+	if(app->overlay == UI_OVERLAY_LINKS) { links_keys(app, input); return; }
 	if(app->overlay == UI_OVERLAY_MESSAGES) {
 		for(u32 index = 0; index < input->key_count; ++index) {
 			u32 sym = input->keys[index].keysym;
@@ -5249,6 +5412,7 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 			scratch_end(&sc);
 			if(app->overlay == UI_OVERLAY_SEARCH) search_update(app);
 			if(app->overlay == UI_OVERLAY_COMMAND) command_input_changed(app);
+			if(link_picker_visible(app)) link_picker_update(app, true);
 			continue;
 		}
 		if(app->overlay == UI_OVERLAY_COMMAND) {
@@ -5290,21 +5454,30 @@ internal void ui_keyboard_overlay(App *app, PlatformInput *input)
 				continue;
 			}
 		}
+		if(link_picker_key(app, sym, event->mods)) continue;
 		if(input_edit_key(app, sym, event->mods)) {
 			if(app->overlay == UI_OVERLAY_COMMAND) command_input_changed(app);
+			if(app->overlay == UI_OVERLAY_SEARCH) search_update(app);
+			if(link_picker_visible(app)) link_picker_update(app, true);
 			continue;
 		}
 		s32 move = 0;
 		if(sym == XKB_KEY_Down || sym == XKB_KEY_Tab || (ctrl && (sym == XKB_KEY_n || sym == XKB_KEY_j))) move = 1;
 		if(sym == XKB_KEY_Up || sym == XKB_KEY_ISO_Left_Tab || (ctrl && (sym == XKB_KEY_p || sym == XKB_KEY_k))) move = -1;
-		if(move && app->result_count) app->result_cursor = (app->result_cursor + move + (s32)app->result_count) % (s32)app->result_count;
+		if(sym == XKB_KEY_Page_Down) move = 8;
+		if(sym == XKB_KEY_Page_Up)   move = -8;
+		if(move && app->result_count) {
+			s32 count = (s32)app->result_count, next = app->result_cursor + move;
+			app->result_cursor = (move == 1 || move == -1) ? (next + count) % count : Clamp(next, 0, count - 1); // arrows wrap, pages stop
+		}
 	}
 
 	if(!app->overlay_opened && input->text_size > 0 && !(input->mods & PLATFORM_MOD_CTRL)) {
 		input_insert(app, (const char *)input->text, input->text_size);
 		if(app->overlay == UI_OVERLAY_COMMAND) command_input_changed(app);
+		if(app->overlay == UI_OVERLAY_SEARCH) search_update(app);
+		if(link_picker_visible(app)) link_picker_update(app, true);
 	}
-	if(app->overlay == UI_OVERLAY_SEARCH) search_update(app);
 }
 
 // NOTE: the command bar opened with a command typed, its completions (files for open / save) showing
@@ -5550,7 +5723,7 @@ internal void ui_keyboard(App *app, PlatformInput *input)
 				case XKB_KEY_z: app_undo(app); break;
 				case XKB_KEY_s: app_save(app, NULL); break;
 				case XKB_KEY_S: command_prefill(app, "save "); continue;        // ctrl+shift+s: save as
-				case XKB_KEY_o: command_prefill(app, "open "); continue;
+				case XKB_KEY_o: app_open_file_dialog(app); continue;
 				case XKB_KEY_e: command_prefill(app, "export "); continue;
 				case XKB_KEY_n: app_new_diagram(app); break;
 				case XKB_KEY_a:
@@ -5824,6 +5997,7 @@ internal String8 app_font_file(App *app, u32 choice)
 
 internal void ui_frame(App *app, PlatformInput *input_raw)
 {
+	repo_job_poll(app);
 	app->animating     = false;
 	app->ticking       = false;
 	app->table_cursor  = PLATFORM_CURSOR_DEFAULT;
@@ -5876,7 +6050,7 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 	draw_begin(&app->draw, app->renderer.extent.width, app->renderer.extent.height, (f32)app->scale * zoom);
 	app->draw.rounding   = 1.0f;
 	app->draw.text_gamma = app->settings.text_gamma;
-	if(PlatformWindowIsLayer(app->window)) draw_rect(&app->draw, window, COLOR_BG, 0);
+	if(app->window && PlatformWindowIsLayer(app->window)) draw_rect(&app->draw, window, COLOR_BG, 0);
 
 	Rect panels = {UI_GAP, UI_GAP, w - UI_GAP, h - UI_GAP};
 	layout_compute(&app->layout, app->layout.root, panels);

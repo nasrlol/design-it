@@ -333,8 +333,10 @@ internal b32 vk_create_atlas(VulkanRenderer *renderer)
 	VkCheck(vkCreateImageView(device, &view, NULL, &renderer->atlas_view));
 
 	VkSamplerCreateInfo sampler = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-	sampler.magFilter    = VK_FILTER_NEAREST; // glyphs are drawn 1:1 on the pixel grid
-	sampler.minFilter    = VK_FILTER_NEAREST;
+	// NOTE: bilinear: ui glyphs sit 1:1 on the pixel grid, where every fragment samples a texel center
+	// and this equals nearest. scaled canvas glyphs need it to shrink smoothly (1px gutter in the atlas)
+	sampler.magFilter    = VK_FILTER_LINEAR;
+	sampler.minFilter    = VK_FILTER_LINEAR;
 	sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -368,7 +370,7 @@ internal b32 vk_create_atlas(VulkanRenderer *renderer)
 	write.pImageInfo      = &image_info;
 	vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
 
-	VkPushConstantRange push = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(f32) * 4};
+	VkPushConstantRange push = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(f32) * 8};
 	VkPipelineLayoutCreateInfo pipeline_layout = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 	pipeline_layout.setLayoutCount         = 1;
 	pipeline_layout.pSetLayouts            = &renderer->set_layout;
@@ -871,7 +873,10 @@ internal b32 vk_render(VulkanRenderer *renderer, DrawList *list, FontSystem *fon
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, renderer->pipeline_layout, 0, 1, &renderer->descriptor_set, 0, NULL);
 		VkDeviceSize offset = 0;
 		vkCmdBindVertexBuffers(cmd, 0, 1, &frame->instances, &offset);
-		f32 push[4] = {(f32)renderer->extent.width, (f32)renderer->extent.height, list->text_gamma > 0 ? list->text_gamma : 0.8f, 1.0f / FONT_ATLAS_SIZE};
+		// NOTE: the background's brightness, so text weight can tell light-on-dark from dark-on-light
+		f32 bg_r = (f32)((clear_rgba >> 24) & 0xFF) / 255.0f, bg_g = (f32)((clear_rgba >> 16) & 0xFF) / 255.0f, bg_b = (f32)((clear_rgba >> 8) & 0xFF) / 255.0f;
+		f32 push[8] = {(f32)renderer->extent.width, (f32)renderer->extent.height, list->text_gamma > 0 ? list->text_gamma : 0.8f, 1.0f / FONT_ATLAS_SIZE,
+		               0.2126f * bg_r + 0.7152f * bg_g + 0.0722f * bg_b, 0.0f, 0.0f, 0.0f};
 		vkCmdPushConstants(cmd, renderer->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
 
 		for(u32 index = 0; index < list->batch_count; ++index) {
@@ -945,11 +950,15 @@ internal b32 vk_render(VulkanRenderer *renderer, DrawList *list, FontSystem *fon
 		// NOTE: nothing to present: the tile is read back below
 		if(capture) {
 			vkQueueWaitIdle(renderer->queue);
-			renderer->capture_request = false;
-			renderer->capture_ready   = true;
 			renderer->capture_bgra    = false;
 			renderer->capture_width   = renderer->extent.width;
 			renderer->capture_height  = renderer->extent.height;
+			if(renderer->capture_request) {
+				renderer->capture_request = false;
+				renderer->capture_ready   = true;
+			} else {
+				vk_write_capture(renderer); // a capture_path: --bench-zoom's DESIGN_IT_BENCH_SHOT
+			}
 		}
 		renderer->frame_index = (renderer->frame_index + 1) % VK_FRAMES_IN_FLIGHT;
 		return true;

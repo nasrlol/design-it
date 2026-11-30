@@ -44,6 +44,10 @@ struct WaylandState {
 	struct wp_cursor_shape_device_v1  *cursor_shape_device;
 	struct zwp_pointer_gesture_pinch_v1 *pinch;
 	f32                                pinch_scale; // the gesture's scale at the last update
+	u32                                seat_version;
+	u32                                axis_source;          // this pointer frame's WL_POINTER_AXIS_SOURCE_*
+	f32                                axis_pending_x, axis_pending_y; // axis values waiting for the frame event
+	b32                                axis_pending;
 	struct xkb_context                *xkb_context;
 	struct xkb_keymap                 *xkb_keymap;
 	struct xkb_state                  *xkb_state;

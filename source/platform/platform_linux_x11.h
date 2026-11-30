@@ -6,6 +6,27 @@
 // core font cursors, XDND v5 for file drops, Xft.dpi for the scale. vulkan presents through
 // VK_KHR_xlib_surface, so like wayland we never touch pixels ourselves.
 
+// NOTE: XInput 2.1 smooth scrolling (platform_linux_x11_xi2.cpp)
+typedef struct X11ScrollValuator X11ScrollValuator;
+struct X11ScrollValuator {
+	int    deviceid; // the physical (slave) device, the events' sourceid
+	int    number;   // valuator index
+	b32    vertical;
+	b32    touchpad;
+	double increment; // valuator units per notch
+	double last;
+	b32    have_last;
+};
+
+typedef struct X11Xi2 X11Xi2;
+struct X11Xi2 {
+	b32               enabled;
+	int               opcode;
+	b32               smooth_seen;
+	X11ScrollValuator valuators[32];
+	u32               count;
+};
+
 typedef struct X11State X11State;
 struct X11State {
 	Display *display;
@@ -36,6 +57,7 @@ struct X11State {
 	b32    xdnd_accept; // the source offers text/uri-list
 	f32    xdnd_x, xdnd_y;
 
+	X11Xi2        xi2;
 	PlatformInput input;
 	u8            keys_down[32]; // keycode bitset, a press of a held key is a repeat
 	u32           cursor;

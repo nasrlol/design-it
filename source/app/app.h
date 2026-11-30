@@ -8,6 +8,8 @@ struct AppArgs {
 	b32   layer;            // --layer: wlr layer shell overlay
 	char  anchor[16];       // --anchor=center|top|bottom-right|...
 	char  screenshot[512];  // --screenshot=<file.ppm>: capture a frame and quit
+	b32   bench_zoom;       // --bench-zoom: offscreen pinch sweeps over the canvas, prints frame and font costs, quits
+	b32   links_report;     // --links-report: :clone every node with a repo, print what auto-link finds, quit
 	char  open_view[32];    // --open=<view>: focus or open a view at startup
 	char  open_file[512];   // positional .dit / .dit.txt file
 	char  template_name[32];// --template=<arch|ecs|microservices|compiler|uml|stress>

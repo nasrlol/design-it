@@ -165,6 +165,7 @@ internal void font_reset_caches(FontSystem *fonts)
 	fonts->dirty_y0    = 0;
 	fonts->dirty_y1    = FONT_ATLAS_SIZE;
 	++fonts->atlas_generation; // every run's cached placement is stale now
+	++fonts->stats.atlas_resets;
 }
 
 internal void font_reset_runs(FontSystem *fonts)
@@ -173,6 +174,7 @@ internal void font_reset_runs(FontSystem *fonts)
 	fonts->run_count = 0;
 	arena_clear(fonts->run_arena);
 	++fonts->runs_generation; // every recent entry points at a cleared run now
+	++fonts->stats.run_resets;
 }
 
 internal b32 font_init(Arena *arena, FontSystem *fonts)
@@ -208,12 +210,15 @@ internal b32 font_init(Arena *arena, FontSystem *fonts)
 
 internal void font_drop_faces(FontSystem *fonts)
 {
+	if(fonts->face_count) ++fonts->stats.face_drops;
 	for(u32 index = 0; index < fonts->face_count; ++index) {
 		hb_font_destroy(fonts->faces[index].hb);
 		FT_Done_Face(fonts->faces[index].face);
 	}
 	fonts->face_count = 0;
 	for(u32 kind = 0; kind < FONT_KIND_COUNT; ++kind) fonts->last_face[kind] = FONT_NO_FACE;
+	MemSetZero(fonts->face_by_px, sizeof(fonts->face_by_px));
+	MemSetZero(fonts->reference_face, sizeof(fonts->reference_face));
 	font_reset_caches(fonts);
 	font_reset_runs(fonts);
 }
@@ -271,14 +276,39 @@ internal u32 font_face(FontSystem *fonts, FontKind kind, f32 size)
 	return face;
 }
 
-internal u32 font_face_lookup(FontSystem *fonts, FontKind kind, f32 size)
+internal u32 font_face_create(FontSystem *fonts, FontKind kind, u32 px, b32 reference);
+
+// NOTE: the face for a physical pixel size (hinted, drawn). small sizes are a table lookup
+internal u32 font_face_px(FontSystem *fonts, FontKind kind, u32 px)
 {
-	u32 px = (u32)(size * fonts->scale + 0.5f);
+	px = Max(px, 1u);
+	if(px < FONT_PX_TABLE && fonts->face_by_px[kind][px]) return fonts->face_by_px[kind][px] - 1u;
 	for(u32 index = 0; index < fonts->face_count; ++index) {
-		if(fonts->faces[index].kind == kind && fonts->faces[index].px == px) {
+		if(fonts->faces[index].kind == kind && fonts->faces[index].px == px && !fonts->faces[index].reference) {
+			if(px < FONT_PX_TABLE) fonts->face_by_px[kind][px] = (u16)(index + 1);
 			return index;
 		}
 	}
+	u32 face = font_face_create(fonts, kind, px, false);
+	if(px < FONT_PX_TABLE) fonts->face_by_px[kind][px] = (u16)(face + 1);
+	return face;
+}
+
+internal u32 font_face_reference(FontSystem *fonts, FontKind kind)
+{
+	if(fonts->reference_face[kind]) return fonts->reference_face[kind] - 1u;
+	u32 face = font_face_create(fonts, kind, FONT_REF_PX, true);
+	fonts->reference_face[kind] = (u16)(face + 1);
+	return face;
+}
+
+internal u32 font_face_lookup(FontSystem *fonts, FontKind kind, f32 size)
+{
+	return font_face_px(fonts, kind, (u32)(size * fonts->scale + 0.5f));
+}
+
+internal u32 font_face_create(FontSystem *fonts, FontKind kind, u32 px, b32 reference)
+{
 
 	if(fonts->face_count >= FONT_MAX_FACES) {
 		// NOTE: font sizes are user settings now, so faces can pile up while someone drags a size
@@ -286,6 +316,7 @@ internal u32 font_face_lookup(FontSystem *fonts, FontKind kind, f32 size)
 		font_drop_faces(fonts);
 	}
 
+	u64       t0   = time_now_ns();
 	FontFace *face = &fonts->faces[fonts->face_count];
 	String8   data = fonts->font_data[kind];
 	if(fonts->face_index[kind] < 0) {
@@ -296,20 +327,33 @@ internal u32 font_face_lookup(FontSystem *fonts, FontKind kind, f32 size)
 	}
 	FT_Set_Pixel_Sizes(face->face, 0, px);
 	face->hb          = hb_ft_font_create_referenced(face->face);
-	hb_ft_font_set_load_flags(face->hb, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT);
+	// NOTE: shaping is unhinted everywhere: advances are the design's (fractional), and glyphs land on
+	// them to a quarter pixel. the bitmaps are still light hinted (vertical only, crisp baselines)
+	hb_ft_font_set_load_flags(face->hb, FT_LOAD_DEFAULT | FT_LOAD_NO_HINTING);
 	face->kind        = kind;
 	face->px          = px;
+	face->reference   = reference;
 	face->ascent      = (f32)face->face->size->metrics.ascender / 64.0f;
 	face->descent     = (f32)-face->face->size->metrics.descender / 64.0f;
 	face->line_height = (f32)face->face->size->metrics.height / 64.0f;
+	++fonts->stats.faces_created;
+	fonts->stats.ns_faces += time_now_ns() - t0;
 	return fonts->face_count++;
 }
 
 //- glyph atlas
 
+// NOTE: sub = which quarter pixel the glyph is rendered shifted right by (0-3), for text positioned
+// between pixels: the canvas places glyphs at exact advances and picks the nearest quarter
+internal GlyphEntry *font_glyph_sub(FontSystem *fonts, u32 face_index, u32 glyph, u32 sub);
 internal GlyphEntry *font_glyph(FontSystem *fonts, u32 face_index, u32 glyph)
 {
-	u32 key  = ((face_index << 20) | (glyph & 0xFFFFF)) + 1;
+	return font_glyph_sub(fonts, face_index, glyph, 0);
+}
+
+internal GlyphEntry *font_glyph_sub(FontSystem *fonts, u32 face_index, u32 glyph, u32 sub)
+{
+	u32 key  = ((face_index << 22) | ((sub & 3) << 20) | (glyph & 0xFFFFF)) + 1;
 	u32 slot = (key * 2654435761u) & (FONT_GLYPH_SLOTS - 1);
 
 	for(;;) {
@@ -325,15 +369,16 @@ internal GlyphEntry *font_glyph(FontSystem *fonts, u32 face_index, u32 glyph)
 
 	if(fonts->glyph_count >= FONT_GLYPH_SLOTS * 3 / 4) {
 		font_reset_caches(fonts);
-		return font_glyph(fonts, face_index, glyph);
+		return font_glyph_sub(fonts, face_index, glyph, sub);
 	}
 
 	//- rasterize
+	u64       t0   = time_now_ns();
 	FontFace *face = &fonts->faces[face_index];
-	if(FT_Load_Glyph(face->face, glyph, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) != 0 ||
-	   FT_Render_Glyph(face->face->glyph, FT_RENDER_MODE_LIGHT) != 0) {
-		return NULL;
-	}
+	if(FT_Load_Glyph(face->face, glyph, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) != 0) return NULL;
+	// light hinting only snaps vertically, so a horizontal shift of the outline keeps the hinting
+	if(sub && face->face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Translate(&face->face->glyph->outline, (FT_Pos)(sub & 3) * 16, 0);
+	if(FT_Render_Glyph(face->face->glyph, FT_RENDER_MODE_LIGHT) != 0) return NULL;
 	FT_GlyphSlot slot_data = face->face->glyph;
 	FT_Bitmap   *bitmap    = &slot_data->bitmap;
 	u32          w         = Min(bitmap->width, 255u);
@@ -347,7 +392,7 @@ internal GlyphEntry *font_glyph(FontSystem *fonts, u32 face_index, u32 glyph)
 	}
 	if(fonts->shelf_y + h + 1 > FONT_ATLAS_SIZE) {
 		font_reset_caches(fonts);
-		return font_glyph(fonts, face_index, glyph);
+		return font_glyph_sub(fonts, face_index, glyph, sub);
 	}
 
 	u32 x = fonts->shelf_x;
@@ -375,6 +420,8 @@ internal GlyphEntry *font_glyph(FontSystem *fonts, u32 face_index, u32 glyph)
 	entry->bearing_x  = (s16)slot_data->bitmap_left;
 	entry->bearing_y  = (s16)slot_data->bitmap_top;
 	++fonts->glyph_count;
+	++fonts->stats.glyphs_rasterized;
+	fonts->stats.ns_raster += time_now_ns() - t0;
 	return entry;
 }
 
@@ -421,6 +468,7 @@ internal ShapedRun *font_shape_slow(FontSystem *fonts, u32 face_index, String8 t
 		return font_shape_slow(fonts, face_index, text);
 	}
 
+	u64       t0   = time_now_ns();
 	FontFace *face = &fonts->faces[face_index];
 	hb_buffer_clear_contents(fonts->buffer);
 	hb_buffer_add_utf8(fonts->buffer, (const char *)text.data, (int)text.size, 0, (int)text.size);
@@ -453,6 +501,8 @@ internal ShapedRun *font_shape_slow(FontSystem *fonts, u32 face_index, String8 t
 	}
 	run->width = pen;
 	++fonts->run_count;
+	++fonts->stats.runs_shaped;
+	fonts->stats.ns_shape += time_now_ns() - t0;
 	return run;
 }
 
@@ -475,9 +525,20 @@ internal f32 font_ascent(FontSystem *fonts, FontKind kind, f32 size)
 	return fonts->faces[font_face(fonts, kind, size)].ascent / fonts->scale;
 }
 
+// NOTE: a pen position split into the whole pixel and the quarter pixel (0-3) the bitmap is shifted by
+internal u32 font_subpixel(f32 x, f32 *whole)
+{
+	f32 w   = floorf(x);
+	u32 sub = (u32)floorf((x - w) * 4.0f + 0.5f);
+	if(sub == 4) { sub = 0; w += 1.0f; }
+	*whole = w;
+	return sub;
+}
+
 internal void draw_run(DrawList *list, FontSystem *fonts, u32 face, ShapedRun *run, u32 glyph_count, f32 x, f32 baseline, u32 color)
 {
-	// NOTE: snap the origin to the physical grid, glyph bitmaps are rendered for whole pixels
+	// NOTE: snap the origin to the physical grid. the glyphs inside keep their fractional advances to
+	// a quarter pixel (pre-shifted bitmaps), which only depends on the run: cached with the placement
 	f32 ox    = floorf(x * fonts->scale + 0.5f);
 	f32 oy    = floorf(baseline * fonts->scale + 0.5f);
 
@@ -487,7 +548,9 @@ internal void draw_run(DrawList *list, FontSystem *fonts, u32 face, ShapedRun *r
 	for(u32 attempt = 0; run->atlas_generation != fonts->atlas_generation && attempt < 3; ++attempt) {
 		u32 generation = fonts->atlas_generation;
 		for(u32 index = 0; index < run->glyph_count; ++index) {
-			GlyphEntry *glyph = font_glyph(fonts, run->glyphs[index].face, run->glyphs[index].glyph);
+			f32         whole = 0.0f;
+			u32         sub   = font_subpixel(run->glyphs[index].x, &whole);
+			GlyphEntry *glyph = font_glyph_sub(fonts, run->glyphs[index].face, run->glyphs[index].glyph, sub);
 			RunGlyph   *place = &run->placed[index];
 			if(glyph) {
 				*place = RunGlyph{glyph->x, glyph->y, glyph->w, glyph->h, glyph->bearing_x, glyph->bearing_y};
@@ -504,7 +567,9 @@ internal void draw_run(DrawList *list, FontSystem *fonts, u32 face, ShapedRun *r
 		if(glyph->w == 0 || glyph->h == 0) {
 			continue;
 		}
-		f32 x0 = floorf(ox + shaped->x + 0.5f) + glyph->bearing_x;
+		f32 whole = 0.0f;
+		font_subpixel(shaped->x, &whole);
+		f32 x0 = ox + whole + glyph->bearing_x;
 		f32 y0 = floorf(oy + shaped->y + 0.5f) - glyph->bearing_y;
 		draw_glyph_physical(list, x0, y0, x0 + glyph->w, y0 + glyph->h, glyph->x, glyph->y, color);
 	}
@@ -547,4 +612,126 @@ internal f32 draw_text_fit(DrawList *list, FontSystem *fonts, FontKind kind, f32
 	f32 cut = (keep < run->glyph_count) ? run->glyphs[keep].x : run->width;
 	draw_run(list, fonts, face, dots, dots->glyph_count, x + cut / fonts->scale, baseline, color);
 	return (cut + dots->width) / fonts->scale;
+}
+
+//- scaled text (canvas)
+
+// NOTE: the rasterized sizes canvas text is drawn from: every pixel up to 24 (small text keeps its
+// hinting, the nearest one is drawn 1:1), then steps of ~19% up to 128. above that, upscaled
+global_variable const u16 font_ladder[] = {
+	4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+	28, 34, 40, 48, 57, 68, 81, 96, 114, 128,
+};
+
+internal u32 font_ladder_px(f32 target)
+{
+	// up to 24: the nearest whole pixel, drawn 1:1 (a mismatch of at most ~4%, either way)
+	if(target < 24.5f) return (u32)Max(floorf(target + 0.5f), 4.0f);
+	for(u32 i = 0; i < ArrayCount(font_ladder); ++i) if((f32)font_ladder[i] >= target - 0.02f) return font_ladder[i];
+	return font_ladder[ArrayCount(font_ladder) - 1];
+}
+
+internal f32 font_measure_scaled(FontSystem *fonts, FontKind kind, f32 size, String8 text)
+{
+	if(text.size == 0) return 0.0f;
+	u32        face = font_face_reference(fonts, kind);
+	ShapedRun *run  = font_shape(fonts, face, text);
+	return run->width * (size / (f32)FONT_REF_PX);
+}
+
+internal f32 font_line_height_scaled(FontSystem *fonts, FontKind kind, f32 size)
+{
+	return fonts->faces[font_face_reference(fonts, kind)].line_height * (size / (f32)FONT_REF_PX);
+}
+
+internal f32 font_ascent_scaled(FontSystem *fonts, FontKind kind, f32 size)
+{
+	return fonts->faces[font_face_reference(fonts, kind)].ascent * (size / (f32)FONT_REF_PX);
+}
+
+// NOTE: the reference face and the ladder rung for a size. creating a face can drop them all when
+// the table is full, so both are looked up before shaping, again if a drop happened in between
+internal void font_scaled_faces(FontSystem *fonts, FontKind kind, f32 size, u32 *reference, u32 *rung_face)
+{
+	for(u32 attempt = 0; attempt < 2; ++attempt) {
+		u64 drops  = fonts->stats.face_drops;
+		*reference = font_face_reference(fonts, kind);
+		*rung_face = font_face_px(fonts, kind, font_ladder_px(size * fonts->scale));
+		if(drops == fonts->stats.face_drops) return;
+	}
+}
+
+// NOTE: the first count glyphs of a reference run at (x, baseline), logical, bitmaps from face
+internal void draw_run_scaled(DrawList *list, FontSystem *fonts, u32 face, f32 size, ShapedRun *run, u32 count, f32 x, f32 baseline, u32 color)
+{
+	f32 target = size * fonts->scale; // physical pixel size
+	if(target < 1.5f) return;         // a smudge either way
+	u32 rung   = fonts->faces[face].px;
+	f32 k      = target / (f32)FONT_REF_PX; // reference pixels -> physical
+	f32 s      = target / (f32)rung;        // rung bitmap -> physical
+	// NOTE: a rung within 5% (always the case up to 24 px, where the ladder has every size) draws its
+	// hinted bitmaps 1:1 on the pixel grid, crisp like ui text. the pen still follows the exact
+	// advances, so widths stay proportional to the zoom. bigger text is scaled, where softness hides
+	// while the camera moves, everything is fractional and filtered: text glides with its box. a frame
+	// after it stops, it settles back on the pixel grid. widths are the same either way
+	b32 exact  = !fonts->moving && fabsf(s - 1.0f) <= 0.05f;
+	f32 ox     = x * fonts->scale;
+	f32 oy     = baseline * fonts->scale;
+	if(exact) oy = floorf(oy + 0.5f);
+	// NOTE: if the atlas fills up and is cleared halfway, what was already queued shows stale pixels
+	// for one frame. the entry font_glyph returns is always fresh
+	for(u32 index = 0; index < count; ++index) {
+		ShapedGlyph *shaped = &run->glyphs[index];
+		f32          px     = ox + shaped->x * k;
+		f32          py     = oy + shaped->y * k;
+		// NOTE: 1:1 glyphs keep their exact pen position to a quarter pixel (a pre-shifted bitmap), so
+		// the spacing is even even where the advances don't land on whole pixels
+		f32          whole  = 0.0f;
+		u32          sub    = font_subpixel(px, &whole);
+		if(!exact) sub = 0;
+		GlyphEntry  *glyph  = font_glyph_sub(fonts, face, shaped->glyph, sub);
+		if(!glyph || glyph->w == 0 || glyph->h == 0) continue;
+		if(exact) {
+			f32 x0 = whole + glyph->bearing_x;
+			f32 y0 = floorf(py + 0.5f) - glyph->bearing_y;
+			draw_glyph_scaled(list, x0, y0, x0 + glyph->w, y0 + glyph->h, glyph->x, glyph->y, glyph->w, glyph->h, color);
+		} else {
+			f32 x0 = px + (f32)glyph->bearing_x * s;
+			f32 y0 = py - (f32)glyph->bearing_y * s;
+			draw_glyph_scaled(list, x0, y0, x0 + (f32)glyph->w * s, y0 + (f32)glyph->h * s, glyph->x, glyph->y, glyph->w, glyph->h, color);
+		}
+	}
+}
+
+internal f32 draw_text_scaled(DrawList *list, FontSystem *fonts, FontKind kind, f32 size, f32 x, f32 baseline, String8 text, u32 color)
+{
+	if(text.size == 0) return 0.0f;
+	u32 reference = 0, face = 0;
+	font_scaled_faces(fonts, kind, size, &reference, &face);
+	ShapedRun *run = font_shape(fonts, reference, text);
+	draw_run_scaled(list, fonts, face, size, run, run->glyph_count, x, baseline, color);
+	return run->width * (size / (f32)FONT_REF_PX);
+}
+
+internal f32 draw_text_fit_scaled(DrawList *list, FontSystem *fonts, FontKind kind, f32 size, f32 x, f32 baseline, f32 max_width, String8 text, u32 color)
+{
+	if(text.size == 0 || size <= 0.0f) return 0.0f;
+	u32 reference = 0, face = 0;
+	font_scaled_faces(fonts, kind, size, &reference, &face);
+	ShapedRun *run   = font_shape(fonts, reference, text);
+	f32        k     = size / (f32)FONT_REF_PX; // reference pixels -> logical
+	f32        limit = max_width / k;
+	if(run->width <= limit) {
+		draw_run_scaled(list, fonts, face, size, run, run->glyph_count, x, baseline, color);
+		return run->width * k;
+	}
+	ShapedRun *dots      = font_shape(fonts, reference, str8("…"));
+	f32        available = limit - dots->width;
+	u32        keep      = 0;
+	while(keep < run->glyph_count && run->glyphs[keep].x < available) ++keep;
+	keep = (keep > 0) ? keep - 1 : 0;
+	draw_run_scaled(list, fonts, face, size, run, keep, x, baseline, color);
+	f32 cut = (keep < run->glyph_count) ? run->glyphs[keep].x : run->width;
+	draw_run_scaled(list, fonts, face, size, dots, dots->glyph_count, x + cut * k, baseline, color);
+	return (cut + dots->width) * k;
 }

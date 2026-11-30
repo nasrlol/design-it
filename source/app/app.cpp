@@ -45,6 +45,10 @@ internal void app_parse_args(AppArgs *args, int argc, char **argv)
 		} else if(arg_value(arg, "--anchor", &value) && value) {
 			snprintf(args->anchor, sizeof(args->anchor), "%s", value);
 			args->layer = true;
+		} else if(arg_value(arg, "--bench-zoom", &value)) {
+			args->bench_zoom = true;
+		} else if(arg_value(arg, "--links-report", &value)) {
+			args->links_report = true;
 		} else if(arg_value(arg, "--screenshot", &value) && value) {
 			snprintf(args->screenshot, sizeof(args->screenshot), "%s", value);
 		} else if(arg_value(arg, "--open", &value) && value) {
@@ -570,6 +574,9 @@ internal void app_live_refresh(void *user)
 	input.text_size  = 0;
 	input.scroll_x   = 0;
 	input.scroll_y   = 0;
+	input.scroll_px_x = 0;
+	input.scroll_px_y = 0;
+	input.scroll_end  = false;
 	input.drop_count = 0;
 	input.changed    = true;
 
@@ -586,6 +593,158 @@ internal void app_live_refresh(void *user)
 	u32 clear = PlatformWindowIsLayer(app->window) ? 0x0B0B0B00u : app->settings.colors[UI_COLOR_BG];
 	PlatformWindowRequestFrame(app->window);
 	if(!vk_render(&app->renderer, &app->draw, &app->fonts, clear)) PlatformWindowCancelFrame(app->window);
+}
+
+//- zoom benchmark
+// NOTE: --bench-zoom [file]: no window. the canvas pinches from 0.15x to 3x and back, 1.9% a frame
+// like a real pinch, twice: cold caches, then warm. prints per frame cpu cost and the font work
+
+internal int bench_cmp_f64(const void *a, const void *b)
+{
+	f64 x = *(const f64 *)a, y = *(const f64 *)b;
+	return (x > y) - (x < y);
+}
+
+internal void bench_summary(const char *what, f64 *ms, u32 n)
+{
+	f64 *sorted = (f64 *)malloc(sizeof(f64) * n);
+	MemCpy(sorted, ms, sizeof(f64) * n);
+	qsort(sorted, n, sizeof(f64), bench_cmp_f64);
+	f64 sum = 0;
+	for(u32 i = 0; i < n; ++i) sum += ms[i];
+	printf("  %-8s mean %6.2f  p50 %6.2f  p95 %6.2f  max %7.2f ms\n", what, sum / n, sorted[n / 2], sorted[(n * 95) / 100], sorted[n - 1]);
+	free(sorted);
+}
+
+internal int app_bench_zoom(App *app, Arena *arena)
+{
+	if(!font_init(arena, &app->fonts)) { printf("font init failed\n"); return 1; }
+	draw_init(arena, &app->draw);
+	app->width = 1600; app->height = 1000; app->scale = 1; app->ui_scale = 1.0f;
+	VulkanSurfaceSource none = {VK_SURFACE_SOURCE_NONE, NULL, NULL};
+	if(!vk_init(&app->renderer, none, 1600, 1000)) { printf("offscreen vulkan unavailable: %s\n", vk_loader_error); return 1; }
+	View *view = NULL;
+	for(u32 i = 0; i < UI_MAX_VIEWS && !view; ++i) if(app->layout.views[i].kind == VIEW_CANVAS) view = &app->layout.views[i];
+	if(!view) { printf("no canvas view in the layout\n"); return 1; }
+
+	PlatformInput input = {};
+	input.mouse_in_window = false;
+	for(u32 i = 0; i < 6; ++i) { // settle: fit, first rasterization at the fit zoom
+		{ DrawInstance *mapped = vk_frame_begin(&app->renderer); app->draw.instances = mapped ? mapped : app->draw.own; }
+		ui_frame(app, &input);
+		vk_render(&app->renderer, &app->draw, &app->fonts, app->settings.colors[UI_COLOR_BG]);
+	}
+	// NOTE: DESIGN_IT_BENCH_SHOT=<file.ppm> saves this settled frame (the whole window) before the sweeps
+	const char *shot = getenv("DESIGN_IT_BENCH_SHOT");
+	if(shot && shot[0]) {
+		const char *zs = getenv("DESIGN_IT_BENCH_ZOOM");
+		if(zs && zs[0]) { view->cam_target_zoom = view->cam_zoom = (f32)atof(zs); }
+		for(u32 i = 0; i < 3; ++i) {
+			if(i == 2) app->renderer.capture_path = (char *)shot;
+			{ DrawInstance *mapped = vk_frame_begin(&app->renderer); app->draw.instances = mapped ? mapped : app->draw.own; }
+			ui_frame(app, &input);
+			vk_render(&app->renderer, &app->draw, &app->fonts, app->settings.colors[UI_COLOR_BG]);
+		}
+		app->renderer.capture_path = NULL;
+	}
+	printf("design-it --bench-zoom: %s, %u nodes, 1600x1000, font %.0f / %.0f px\n", app->diagram->file_path[0] ? app->diagram->file_path : "(no file)",
+	       app->diagram->node_count, (f64)UI_FONT, (f64)UI_FONT_SMALL);
+
+	const u32 steps = 160; // 0.15 -> 3.0 is a factor of 20: 1.9% a frame
+	const u32 n     = steps * 2;
+	f64 *ui_ms = (f64 *)malloc(sizeof(f64) * n), *gpu_ms = (f64 *)malloc(sizeof(f64) * n), *font_ms = (f64 *)malloc(sizeof(f64) * n);
+	f32 *zooms = (f32 *)malloc(sizeof(f32) * n);
+	FontStats *deltas = (FontStats *)malloc(sizeof(FontStats) * n);
+	for(u32 pass = 0; pass < 2; ++pass) {
+		FontStats start = app->fonts.stats;
+		for(u32 f = 0; f < n; ++f) {
+			f32 t = (f < steps) ? (f32)f / (f32)(steps - 1) : 1.0f - (f32)(f - steps) / (f32)(steps - 1);
+			f32 z = 0.15f * powf(20.0f, t);
+			view->cam_target_zoom = view->cam_zoom = z;
+			view->cam_fit_pending = false;
+			FontStats before = app->fonts.stats;
+			u64 t0 = time_now_ns();
+			{ DrawInstance *mapped = vk_frame_begin(&app->renderer); app->draw.instances = mapped ? mapped : app->draw.own; }
+			ui_frame(app, &input);
+			u64 t1 = time_now_ns();
+			vk_render(&app->renderer, &app->draw, &app->fonts, app->settings.colors[UI_COLOR_BG]);
+			u64 t2 = time_now_ns();
+			FontStats *d = &deltas[f], *a = &app->fonts.stats;
+			d->faces_created     = a->faces_created - before.faces_created;
+			d->face_drops        = a->face_drops - before.face_drops;
+			d->atlas_resets      = a->atlas_resets - before.atlas_resets;
+			d->glyphs_rasterized = a->glyphs_rasterized - before.glyphs_rasterized;
+			d->runs_shaped       = a->runs_shaped - before.runs_shaped;
+			d->ns_faces = a->ns_faces - before.ns_faces; d->ns_raster = a->ns_raster - before.ns_raster; d->ns_shape = a->ns_shape - before.ns_shape;
+			ui_ms[f]   = (f64)(t1 - t0) / 1e6;
+			gpu_ms[f]  = (f64)(t2 - t1) / 1e6;
+			font_ms[f] = (f64)(d->ns_faces + d->ns_raster + d->ns_shape) / 1e6;
+			zooms[f]   = z;
+		}
+		FontStats *a = &app->fonts.stats;
+		printf("\npass %u (%s caches), %u frames:\n", pass + 1, pass ? "warm" : "cold", n);
+		bench_summary("ui cpu", ui_ms, n);
+		bench_summary("font", font_ms, n);
+		bench_summary("render", gpu_ms, n);
+		printf("  font work: %llu faces created, %llu full wipes, %llu atlas resets, %llu glyphs rasterized, %llu runs shaped\n",
+		       (unsigned long long)(a->faces_created - start.faces_created), (unsigned long long)(a->face_drops - start.face_drops),
+		       (unsigned long long)(a->atlas_resets - start.atlas_resets), (unsigned long long)(a->glyphs_rasterized - start.glyphs_rasterized),
+		       (unsigned long long)(a->runs_shaped - start.runs_shaped));
+		printf("  font time: faces %.1f  raster %.1f  shape %.1f ms\n", (f64)(a->ns_faces - start.ns_faces) / 1e6,
+		       (f64)(a->ns_raster - start.ns_raster) / 1e6, (f64)(a->ns_shape - start.ns_shape) / 1e6);
+		u32 frames_over = 0, frames_font = 0;
+		for(u32 f = 0; f < n; ++f) { if(ui_ms[f] + gpu_ms[f] > 6.94) ++frames_over; if(deltas[f].faces_created || deltas[f].glyphs_rasterized) ++frames_font; }
+		printf("  %u / %u frames did font work, %u / %u over a 144 Hz budget (6.9 ms)\n", frames_font, n, frames_over, n);
+		// the worst frames, and what the font system did in them
+		u32 order[8] = {}; u32 got = 0;
+		for(u32 f = 0; f < n; ++f) {
+			u32 at = got < 8 ? got++ : 7;
+			if(got == 8 && at == 7 && ui_ms[f] <= ui_ms[order[7]]) continue;
+			while(at > 0 && ui_ms[order[at - 1]] < ui_ms[f]) { order[at] = order[at - 1]; --at; }
+			order[at] = f;
+		}
+		printf("  worst frames:  zoom   ui ms  font ms  faces  glyphs  runs  wipes\n");
+		for(u32 i = 0; i < got; ++i) {
+			u32 f = order[i];
+			printf("               %5.2fx %7.2f  %7.2f  %5llu  %6llu  %4llu  %5llu\n", (f64)zooms[f], ui_ms[f], font_ms[f], (unsigned long long)deltas[f].faces_created,
+			       (unsigned long long)deltas[f].glyphs_rasterized, (unsigned long long)deltas[f].runs_shaped, (unsigned long long)deltas[f].face_drops);
+		}
+	}
+	vk_shutdown(&app->renderer);
+	return 0;
+}
+
+//- auto-link report
+// NOTE: --links-report [file]: for every node with a repo, what :clone does (fetch, then scan), with
+// the proposals the review list would show. nothing is changed or saved
+
+internal int app_links_report(App *app)
+{
+	Diagram *dia = app->diagram;
+	u32 repos = 0;
+	for(u32 i = 0; i < dia->node_count; ++i) {
+		DiagramNode *n = &dia->nodes[i];
+		if(!n->alive || !n->repo[0]) continue;
+		++repos;
+		app->active_node = (s32)i;
+		app->message[0]  = 0;
+		repo_clone(app, NULL);
+		printf("\n%s  repo=%s\n  %s\n", n->name, n->repo, app->message);
+		if(!repo_job_busy(app)) continue;
+		while(__atomic_load_n(&app->job.state, __ATOMIC_ACQUIRE) == JOB_RUNNING) sleep_ns(50000000ull);
+		BgJob *job = &app->job;
+		app->message[0] = 0;
+		repo_job_poll(app);
+		app->overlay = UI_OVERLAY_NONE;
+		printf("  %s\n  clone: %s\n", app->message, job->root);
+		for(u32 p = 0; p < job->count; ++p) {
+			LinkProposal *lp = &job->proposals[p];
+			if(lp->link[0]) printf("    %s %-34s -> %-44s %s%s\n", lp->checked ? "[x]" : "[ ]", lp->name, lp->link, lp->why, lp->alternatives ? "  (ambiguous)" : "");
+			else printf("     -  %-34s    nothing found\n", lp->name);
+		}
+	}
+	if(!repos) printf("no node has a repo= in %s\n", dia->file_path);
+	return 0;
 }
 
 //- host main loop
@@ -674,6 +833,9 @@ internal int app_run(App *app)
 		Log("offscreen rendering unavailable (%s), exporting through a window", vk_loader_error);
 		MemSetZero(&app->renderer, sizeof(app->renderer));
 	}
+
+	if(app->args.bench_zoom) return app_bench_zoom(app, arena);
+	if(app->args.links_report) return app_links_report(app);
 
 	WindowParams params = {};
 	params.name         = (char *)"design-it";

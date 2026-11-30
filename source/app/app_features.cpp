@@ -51,10 +51,11 @@ internal void app_shell_open(const char *target)
 {
 #if PLATFORM_APPLE
 	const char *argv[] = {"open", target, NULL};
+	app_spawn_argv(argv);
 #else
 	const char *argv[] = {"xdg-open", target, NULL};
-#endif
 	app_spawn_argv(argv);
+#endif
 }
 #endif
 
@@ -235,14 +236,27 @@ internal void app_open_link(App *app, s32 node, b32 online)
 		return;
 	}
 	const char *link = dia->nodes[node].link;
-	if(!link[0]) {
+	if(!link[0] && !dia->nodes[node].repo[0]) {
 		app_message(app, "%s has no source link: set one in the inspector or :link path/file.c:42", dia->nodes[node].name);
 		return;
 	}
+	b32 repo_itself = !link[0];
+	if(repo_itself) link = dia->nodes[node].repo; // a repo node without a link: the repo itself
 	char url[1024], path[1024];
 	u32  line     = 0;
-	b32  has_url  = diagram_link_url(dia, link, url, sizeof(url));
-	b32  has_path = diagram_link_local(dia, link, path, sizeof(path), &line) && file_exists(path);
+	b32  has_url  = diagram_node_link_url(dia, node, url, sizeof(url));
+	b32  has_path = diagram_node_link_local(dia, node, path, sizeof(path), &line) && file_exists(path);
+	if(repo_itself && !(online && has_url)) {
+		// the clone is a folder: the desktop's file manager, not the editor
+		if(has_path) { app_shell_open(path); app_message(app, "opened %s", path); }
+		else if(has_url) { app_shell_open(url); app_message(app, "opened %s  (not cloned yet: :clone)", url); }
+		else app_message(app, "%s is not cloned yet: :clone", link);
+		return;
+	}
+	if(!has_path && path[0] && diagram_node_repo_owner(dia, node) >= 0 && !has_url) {
+		app_message(app, "no file at %s: the repo is not cloned yet (:clone)", path);
+		return;
+	}
 	if((online && has_url) || (!has_path && has_url)) {
 		app_shell_open(url);
 		app_message(app, "opened %s", url);
@@ -692,12 +706,17 @@ internal void doc_edit_draw(App *app, PlatformInput *input, Rect window)
 	}
 	draw_clip_pop(d);
 
-	// click: put the cursor there
-	if(ButtonPressed(input->mouse[0]) && ui_hovered(input, body)) {
-		u32 line = first + (u32)Max((input->mouse_y - body.y0) / lh, 0.0f);
-		line = Min(line, lines.count - 1);
-		u32 col = (u32)Max((input->mouse_x - body.x0) / cw + 0.5f, 0.0f);
-		ed->cursor = doc_offset_at_col(ed->text, &lines, line, col);
+	// click: put the cursor there, or save & close when tapping outside the doc modal box
+	if(ButtonPressed(input->mouse[0])) {
+		if(ui_hovered(input, body)) {
+			u32 line = first + (u32)Max((input->mouse_y - body.y0) / lh, 0.0f);
+			line = Min(line, lines.count - 1);
+			u32 col = (u32)Max((input->mouse_x - body.x0) / cw + 0.5f, 0.0f);
+			ed->cursor = doc_offset_at_col(ed->text, &lines, line, col);
+		} else if(!app->overlay_opened && !ui_hovered(input, box)) {
+			doc_edit_save(app);
+			app->overlay = UI_OVERLAY_NONE;
+		}
 	}
 	f32 sb = ui_baseline(app, FONT_MONO, UI_FONT_SMALL, box.y1 - 22, 20);
 	String8 info = ui_format(scratch.arena, "%u lines  %u bytes%s", lines.count, ed->size, ed->changed ? "  modified" : "");

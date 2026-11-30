@@ -85,32 +85,38 @@ internal void str_replace_all(char *out, u32 cap, const char *in, const char *wh
 }
 
 // NOTE: the browser url for a link. false when there is nothing to open online
+internal b32 diagram_link_url_in(const char *repo, const char *repo_ref, const char *link, char *out, u32 cap);
 internal b32 diagram_link_url(Diagram *d, const char *link, char *out, u32 cap)
+{
+	return diagram_link_url_in(d->repo, d->repo_ref, link, out, cap);
+}
+
+internal b32 diagram_link_url_in(const char *repo, const char *repo_ref, const char *link, char *out, u32 cap)
 {
 	out[0] = 0;
 	if(!link || !link[0]) return false;
 	if(link_is_url(link)) { snprintf(out, cap, "%s", link); return true; }
-	if(!d->repo[0] || path_is_absolute(link)) return false;
+	if(!repo[0] || path_is_absolute(link)) return false;
 	char path[DIAGRAM_LINK_SIZE];
 	u32  line = 0;
 	link_split(link, path, sizeof(path), &line);
 	const char *rel = path;
 	while(rel[0] == '.' && rel[1] == '/') rel += 2;
 	while(rel[0] == '/') ++rel;
-	const char *ref = d->repo_ref[0] ? d->repo_ref : "HEAD";
+	const char *ref = repo_ref[0] ? repo_ref : "HEAD";
 	char line_s[16];
 	snprintf(line_s, sizeof(line_s), "%u", line);
 
 	// a template: "https://cgit.example.org/repo/tree/{path}?h={ref}#n{line}"
-	if(strstr(d->repo, "{path}")) {
+	if(strstr(repo, "{path}")) {
 		char a[1024], b[1024];
-		str_replace_all(a, sizeof(a), d->repo, "{path}", rel);
+		str_replace_all(a, sizeof(a), repo, "{path}", rel);
 		str_replace_all(b, sizeof(b), a, "{ref}", ref);
 		str_replace_all(out, cap, b, "{line}", line ? line_s : "");
 		return true;
 	}
 	char base[512];
-	repo_normalize_url(d->repo, base, sizeof(base));
+	repo_normalize_url(repo, base, sizeof(base));
 	if(strstr(base, "bitbucket.org")) {
 		if(line) snprintf(out, cap, "%s/src/%s/%s#lines-%u", base, ref, rel, line);
 		else     snprintf(out, cap, "%s/src/%s/%s", base, ref, rel);
@@ -184,7 +190,15 @@ internal void diagram_link_root(Diagram *d, char *out, u32 cap)
 }
 
 // NOTE: the local file of a link. false for urls
+internal b32 diagram_link_local_in(const char *root, const char *link, char *out, u32 cap, u32 *line);
 internal b32 diagram_link_local(Diagram *d, const char *link, char *out, u32 cap, u32 *line)
+{
+	char root[1024];
+	diagram_link_root(d, root, sizeof(root));
+	return diagram_link_local_in(root, link, out, cap, line);
+}
+
+internal b32 diagram_link_local_in(const char *root, const char *link, char *out, u32 cap, u32 *line)
 {
 	out[0] = 0;
 	*line  = 0;
@@ -197,8 +211,6 @@ internal b32 diagram_link_local(Diagram *d, const char *link, char *out, u32 cap
 	char path[DIAGRAM_LINK_SIZE];
 	link_split(link, path, sizeof(path), line);
 	if(path_is_absolute(path)) { snprintf(out, cap, "%s", path); return true; }
-	char root[1024];
-	diagram_link_root(d, root, sizeof(root));
 	const char *rel = path;
 	while(rel[0] == '.' && rel[1] == '/') rel += 2;
 	snprintf(out, cap, "%s/%s", root, rel);
@@ -305,4 +317,86 @@ internal void path_relative_to(const char *path, const char *root, char *out, u3
 	u64 rl = strlen(root);
 	if(rl && !strncmp(path, root, rl) && (path[rl] == '/' || path[rl] == '\\')) snprintf(out, cap, "%s", path + rl + 1);
 	else snprintf(out, cap, "%s", path);
+}
+
+//- per node repos
+
+// NOTE: ~/.cache/design-it/repos/<host>/<path> (windows: %LOCALAPPDATA%), from the repo's url, so the
+// diagram file never holds a machine's path and every diagram naming a repo shares one clone. a repo
+// that is a local path (or file://) is its own clone
+internal void diagram_clone_dir(const char *repo, char *out, u32 cap)
+{
+	out[0] = 0;
+	if(!repo || !repo[0]) return;
+	if(path_is_absolute(repo)) { snprintf(out, cap, "%s", repo); return; }
+	if(!strncmp(repo, "file://", 7)) { snprintf(out, cap, "%s", repo + 7); return; }
+	char url[512];
+	repo_normalize_url(repo, url, sizeof(url));
+	const char *rest = strstr(url, "://");
+	rest = rest ? rest + 3 : url;
+	char base[512];
+#if PLATFORM_WINDOWS
+	const char *local = getenv("LOCALAPPDATA");
+	snprintf(base, sizeof(base), "%s/design-it/repos", local ? local : ".");
+#else
+	const char *cache = getenv("XDG_CACHE_HOME");
+	const char *home  = getenv("HOME");
+	if(cache && cache[0]) snprintf(base, sizeof(base), "%s/design-it/repos", cache);
+	else snprintf(base, sizeof(base), "%s/.cache/design-it/repos", home ? home : ".");
+#endif
+	snprintf(out, cap, "%s/%s", base, rest);
+	// nothing that climbs out of the cache, and no query or fragment in a folder name
+	for(char *c = out; *c; ++c) if(*c == '?' || *c == '#') { *c = 0; break; }
+	for(char *c = strstr(out, ".."); c; c = strstr(c, "..")) { c[0] = '_'; c[1] = '_'; }
+}
+
+internal s32 diagram_node_repo_owner(Diagram *d, s32 node)
+{
+	for(u32 guard = 0; node >= 0 && node < (s32)d->node_count && guard < 64; ++guard) {
+		if(d->nodes[node].alive && d->nodes[node].repo[0]) return node;
+		node = d->nodes[node].parent;
+	}
+	return -1;
+}
+
+internal b32 diagram_node_link_url(Diagram *d, s32 node, char *out, u32 cap)
+{
+	out[0] = 0;
+	if(node < 0 || node >= (s32)d->node_count) return false;
+	DiagramNode *n     = &d->nodes[node];
+	s32          owner = diagram_node_repo_owner(d, node);
+	if(owner < 0) return diagram_link_url(d, n->link, out, cap);
+	DiagramNode *o = &d->nodes[owner];
+	if(!n->link[0]) {
+		if(owner != node) return false;
+		if(path_is_absolute(o->repo) || !strncmp(o->repo, "file://", 7)) return false;
+		repo_normalize_url(o->repo, out, cap); // the repo itself
+		return true;
+	}
+	return diagram_link_url_in(o->repo, o->repo_ref, n->link, out, cap);
+}
+
+internal void diagram_node_link_root(Diagram *d, s32 node, char *out, u32 cap)
+{
+	s32 owner = diagram_node_repo_owner(d, node);
+	if(owner < 0) { diagram_link_root(d, out, cap); return; }
+	diagram_clone_dir(d->nodes[owner].repo, out, cap);
+}
+
+internal b32 diagram_node_link_local(Diagram *d, s32 node, char *out, u32 cap, u32 *line)
+{
+	out[0] = 0;
+	*line  = 0;
+	if(node < 0 || node >= (s32)d->node_count) return false;
+	DiagramNode *n     = &d->nodes[node];
+	s32          owner = diagram_node_repo_owner(d, node);
+	if(owner < 0) return diagram_link_local(d, n->link, out, cap, line);
+	char root[1024];
+	diagram_clone_dir(d->nodes[owner].repo, root, sizeof(root));
+	if(!n->link[0]) {
+		if(owner != node) return false;
+		snprintf(out, cap, "%s", root); // the clone itself
+		return true;
+	}
+	return diagram_link_local_in(root, n->link, out, cap, line);
 }

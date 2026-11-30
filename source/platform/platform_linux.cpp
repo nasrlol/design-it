@@ -173,7 +173,7 @@ internal u64 linux_window_frame_requested(PlatformWindow *window)
 
 internal b32 linux_window_is_layer(PlatformWindow *window)
 {
-	return LinuxIsWayland(window) ? window->wayland.is_layer : window->x11.is_layer;
+	return window && (LinuxIsWayland(window) ? window->wayland.is_layer : window->x11.is_layer);
 }
 
 internal b32 linux_window_suspended(PlatformWindow *window)

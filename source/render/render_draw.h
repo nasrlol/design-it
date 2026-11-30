@@ -113,5 +113,7 @@ internal void draw_line_dashed(DrawList *list, f32 x0, f32 y0, f32 x1, f32 y1, f
 internal void draw_arrow(DrawList *list, f32 tail_x, f32 tail_y, f32 tip_x, f32 tip_y, f32 half_width, f32 border, DrawArrowStyle style, u32 color);
 internal void draw_bezier(DrawList *list, f32 x0, f32 y0, f32 cx0, f32 cy0, f32 cx1, f32 cy1, f32 x1, f32 y1, f32 thickness, f32 dash_period, f32 dash_phase, u32 color);
 internal void draw_glyph_physical(DrawList *list, f32 x0, f32 y0, f32 x1, f32 y1, u32 atlas_x, u32 atlas_y, u32 color);
+// NOTE: a glyph from atlas rect (ax, ay, aw, ah) stretched over a fractional physical rect (scaled canvas text)
+internal void draw_glyph_scaled(DrawList *list, f32 x0, f32 y0, f32 x1, f32 y1, u32 ax, u32 ay, u32 aw, u32 ah, u32 color);
 
 #endif // RENDER_DRAW_H

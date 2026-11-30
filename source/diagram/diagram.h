@@ -175,6 +175,8 @@ struct DiagramNode {
 	char tag[32];       // layer/tag name (e.g. "render", "core")
 	char note[128];     // optional inline description/summary
 	char link[DIAGRAM_LINK_SIZE]; // source link: "path/in/repo.c:42" (relative to the repo) or a full url
+	char repo[160];     // this node's own repo ("" = its container's, else the diagram's): links of it
+	char repo_ref[48];  // and everything inside resolve there, locally in its clone (:clone)
 
 	// long form documentation, multi-line, lives in Diagram.text (doc_len 0 = none)
 	u32  doc_off;

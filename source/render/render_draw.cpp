@@ -280,6 +280,26 @@ internal void draw_bezier(DrawList *list, f32 x0, f32 y0, f32 cx0, f32 cy0, f32 
 	}
 }
 
+internal void draw_glyph_scaled(DrawList *list, f32 x0, f32 y0, f32 x1, f32 y1, u32 ax, u32 ay, u32 aw, u32 ah, u32 color)
+{
+	f32  s       = list->scale;
+	Rect logical = {x0 / s, y0 / s, x1 / s, y1 / s};
+	if(!draw_clip_visible(list, logical)) {
+		return;
+	}
+	DrawInstance *instance = draw_push(list);
+	if(!instance) {
+		return;
+	}
+	instance->rect[0]   = x0;
+	instance->rect[1]   = y0;
+	instance->rect[2]   = x1;
+	instance->rect[3]   = y1;
+	instance->data[0]   = ax | (ay << 16);
+	instance->data[1]   = (aw & 0xFFF) | ((ah & 0xFFF) << 12) | ((u32)DRAW_KIND_GLYPH << 24);
+	instance->colors[0] = instance->colors[1] = color_pack(color);
+}
+
 internal void draw_glyph_physical(DrawList *list, f32 x0, f32 y0, f32 x1, f32 y1, u32 atlas_x, u32 atlas_y, u32 color)
 {
 	f32  s       = list->scale;

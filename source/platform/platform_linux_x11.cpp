@@ -1,3 +1,5 @@
+#include "platform_linux_x11_xi2.cpp"
+
 //- helpers
 
 internal void x11_button_update(PlatformButton *button, b32 down)
@@ -209,6 +211,7 @@ internal void x11_handle_event(X11State *state, XEvent *event)
 {
 	PlatformInput *input = &state->input;
 	if(XFilterEvent(event, None)) return;
+	if(x11_xi2_event(state, event)) return;
 
 	switch(event->type) {
 		case KeyPress: {
@@ -232,6 +235,9 @@ internal void x11_handle_event(X11State *state, XEvent *event)
 			if(button == Button1)      x11_button_update(&input->mouse[0], down);
 			else if(button == Button3) x11_button_update(&input->mouse[1], down);
 			else if(button == Button2) x11_button_update(&input->mouse[2], down);
+			// NOTE: with XI2 scroll valuators the wheel buttons are the server's emulation of the same
+			// scrolling: counting both would scroll twice
+			else if(state->xi2.enabled && button >= Button4 && button <= 7) {}
 			else if(down && button == Button4) input->scroll_y -= 1.0f;
 			else if(down && button == Button5) input->scroll_y += 1.0f;
 			else if(down && button == 6)       input->scroll_x -= 1.0f;
@@ -478,6 +484,7 @@ internal b32 x11_window_open(PlatformWindow *window, WindowParams params)
 	state->cursor = PLATFORM_CURSOR_DEFAULT;
 	XDefineCursor(display, state->window, state->cursors[PLATFORM_CURSOR_DEFAULT]);
 
+	x11_xi2_init(state);
 	XMapWindow(display, state->window);
 	if(state->is_layer) XMoveWindow(display, state->window, x, y);
 	XFlush(display);
@@ -543,6 +550,8 @@ internal b32 x11_window_pump(PlatformWindow *window, PlatformInput *input, s64 t
 	state->input.text_size  = 0;
 	state->input.scroll_x   = 0;
 	state->input.scroll_y   = 0;
+	state->input.scroll_px_x = 0;
+	state->input.scroll_px_y = 0;
 	state->input.drop_count = 0;
 	state->input.changed    = false;
 	return !state->should_close;

@@ -1663,7 +1663,7 @@ internal String8 diagram_export_mermaid(Arena *arena, Diagram *d, MermaidStyle s
 		for(u32 i = 0; i < d->node_count; ++i) {
 			DiagramNode *n = &d->nodes[i];
 			char url[1024];
-			if(!n->alive || !n->link[0] || !diagram_link_url(d, n->link, url, sizeof(url))) continue;
+			if(!n->alive || !n->link[0] || !diagram_node_link_url(d, (s32)(n - d->nodes), url, sizeof(url))) continue;
 			strbuf_fmt(&b, "    click ");
 			ix_emit_id(&b, n->key);
 			strbuf_fmt(&b, " href \"%s\" _blank\n", url);
@@ -1772,7 +1772,7 @@ internal String8 diagram_export_mermaid(Arena *arena, Diagram *d, MermaidStyle s
 	for(u32 i = 0; i < d->node_count; ++i) {
 		DiagramNode *n = &d->nodes[i];
 		char url[1024];
-		if(!n->alive || n->kind == NODE_MODULE || n->kind == NODE_NOTE || !n->link[0] || !diagram_link_url(d, n->link, url, sizeof(url))) continue;
+		if(!n->alive || n->kind == NODE_MODULE || n->kind == NODE_NOTE || !n->link[0] || !diagram_node_link_url(d, (s32)(n - d->nodes), url, sizeof(url))) continue;
 		strbuf_fmt(&b, "    click ");
 		ix_emit_id(&b, n->key);
 		strbuf_fmt(&b, " href \"%s\" \"%s\"\n", url, n->link);
@@ -1824,7 +1824,7 @@ internal void puml_emit_nodes(StrBuf *b, Diagram *d, s32 parent, u32 depth)
 		else if(n->stereotype[0]) { strbuf_fmt(b, " <<"); ix_emit_text(b, n->stereotype, false); strbuf_fmt(b, ">>"); }
 		else if(st) strbuf_fmt(b, " <<%s>>", st);
 		char url[1024];
-		if(n->link[0] && diagram_link_url(d, n->link, url, sizeof(url))) strbuf_fmt(b, " [[%s %s]]", url, n->link);
+		if(n->link[0] && diagram_node_link_url(d, (s32)(n - d->nodes), url, sizeof(url))) strbuf_fmt(b, " [[%s %s]]", url, n->link);
 		if(n->first_section < 0) { strbuf_fmt(b, "\n"); continue; }
 		strbuf_fmt(b, " {\n");
 		b32 first_section = true;

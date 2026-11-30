@@ -55,6 +55,13 @@ internal b32     diagram_export_svg(Diagram *d, const char *path, const u32 *the
 internal b32     diagram_link_url(Diagram *d, const char *link, char *out, u32 cap);              // browser url, needs repo
 internal b32     diagram_link_local(Diagram *d, const char *link, char *out, u32 cap, u32 *line); // file on disk
 internal void    diagram_link_root(Diagram *d, char *out, u32 cap);
+// NOTE: the same for a node's link: its nearest repo= (itself or a container up), else the diagram's.
+// a node with its own repo and no link opens the repo itself (its url, its clone)
+internal s32     diagram_node_repo_owner(Diagram *d, s32 node);                                              // -1 = the diagram's
+internal b32     diagram_node_link_url(Diagram *d, s32 node, char *out, u32 cap);
+internal b32     diagram_node_link_local(Diagram *d, s32 node, char *out, u32 cap, u32 *line);
+internal void    diagram_node_link_root(Diagram *d, s32 node, char *out, u32 cap);
+internal void    diagram_clone_dir(const char *repo, char *out, u32 cap); // where :clone puts a repo url
 internal b32     diagram_detect_repo(Diagram *d, const char *dir, char *toplevel, u32 cap);
 internal void    path_make_absolute(const char *path, char *out, u32 cap);
 internal void    path_relative_to(const char *path, const char *root, char *out, u32 cap);

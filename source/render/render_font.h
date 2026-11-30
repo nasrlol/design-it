@@ -18,11 +18,13 @@ typedef enum FontKind {
 	FONT_KIND_COUNT,
 } FontKind;
 
-#define FONT_MAX_FACES     64
+#define FONT_MAX_FACES     192  // ui sizes + the canvas ladder (about 29 rungs) per kind + a reference face per kind
 #define FONT_ATLAS_SIZE    2048 // 4MB R8, handles many canvas zoom sizes without atlas resets
-#define FONT_GLYPH_SLOTS   16384 // pow2
+#define FONT_GLYPH_SLOTS   32768 // pow2
 #define FONT_RUN_SLOTS     8192  // pow2
 #define FONT_NO_FACE       0xFFFFFFFFu
+#define FONT_PX_TABLE      257
+#define FONT_REF_PX        64     // canvas text is shaped and measured once at this size, then scaled
 
 typedef struct FontFace FontFace;
 struct FontFace {
@@ -30,6 +32,7 @@ struct FontFace {
 	hb_font_t *hb;
 	FontKind   kind;
 	u32        px;          // physical pixel size
+	b32        reference;   // unhinted, only measured and shaped: canvas text layout
 	f32        ascent;      // physical
 	f32        descent;
 	f32        line_height;
@@ -37,7 +40,7 @@ struct FontFace {
 
 typedef struct GlyphEntry GlyphEntry;
 struct GlyphEntry {
-	u32 key;       // (face << 20 | glyph) + 1, 0 = empty
+	u32 key;       // (face << 22 | subpixel << 20 | glyph) + 1, 0 = empty
 	u16 x, y;      // atlas position
 	u8  w, h;      // bitmap size (glyphs are < 256 px)
 	s16 bearing_x;
@@ -88,8 +91,23 @@ struct RecentRun {
 	u32        generation;
 };
 
+// NOTE: running totals of the slow paths, for the profiler and --bench-zoom. a frame's cost is the
+// difference between two snapshots
+typedef struct FontStats FontStats;
+struct FontStats {
+	u64 faces_created;     // FT_New_Memory_Face + a harfbuzz font, one per (kind, pixel size)
+	u64 face_drops;        // every face, glyph and run thrown away (64 faces reached, a scale change)
+	u64 atlas_resets;
+	u64 run_resets;
+	u64 glyphs_rasterized;
+	u64 runs_shaped;
+	u64 ns_faces, ns_raster, ns_shape;
+};
+
 typedef struct FontSystem FontSystem;
 struct FontSystem {
+	FontStats    stats;
+	b32          moving; // the canvas camera is moving: scaled text goes smooth (fractional) instead of crisp
 	FT_Library   library;
 	String8      font_data[FONT_KIND_COUNT]; // the .ttf / .ttc files, kept in memory, shared by faces
 	s32          face_index[FONT_KIND_COUNT]; // which face of a .ttc collection, -1 = not picked yet
@@ -116,6 +134,9 @@ struct FontSystem {
 	// NOTE: last face lookup per kind, the ui asks for the same few sizes all frame
 	f32 last_size[FONT_KIND_COUNT];
 	u32 last_face[FONT_KIND_COUNT]; // FONT_NO_FACE = none
+	// NOTE: faces by pixel size, so the canvas finds its ladder rung without a scan. +1, 0 = none
+	u16 face_by_px[FONT_KIND_COUNT][FONT_PX_TABLE];
+	u16 reference_face[FONT_KIND_COUNT];
 };
 
 internal b32  font_init(Arena *arena, FontSystem *fonts);
@@ -130,5 +151,17 @@ internal f32  font_ascent(FontSystem *fonts, FontKind kind, f32 size);
 internal f32  draw_text(DrawList *list, FontSystem *fonts, FontKind kind, f32 size, f32 x, f32 baseline, String8 text, u32 color);
 // NOTE: cuts with an ellipsis when wider than max_width (ltr), returns the drawn width
 internal f32  draw_text_fit(DrawList *list, FontSystem *fonts, FontKind kind, f32 size, f32 x, f32 baseline, f32 max_width, String8 text, u32 color);
+
+// NOTE: scaled text, for the canvas. size is exact (fractional, zoom times world size): widths and
+// metrics come from one unhinted shaping at FONT_REF_PX, so they are exactly proportional to size and
+// layout never steps or reflows while zooming. glyphs are drawn from a fixed ladder of rasterized
+// sizes (every pixel up to 24, then steps of ~19%). a rung within 5% of the size (all text up to
+// 24 px) draws its hinted bitmaps 1:1 on the pixel grid, crisp like ui text; bigger text is scaled
+// down a little with bilinear filtering at fractional positions.
+internal f32  font_measure_scaled(FontSystem *fonts, FontKind kind, f32 size, String8 text);
+internal f32  font_line_height_scaled(FontSystem *fonts, FontKind kind, f32 size);
+internal f32  font_ascent_scaled(FontSystem *fonts, FontKind kind, f32 size);
+internal f32  draw_text_scaled(DrawList *list, FontSystem *fonts, FontKind kind, f32 size, f32 x, f32 baseline, String8 text, u32 color);
+internal f32  draw_text_fit_scaled(DrawList *list, FontSystem *fonts, FontKind kind, f32 size, f32 x, f32 baseline, f32 max_width, String8 text, u32 color);
 
 #endif // RENDER_FONT_H

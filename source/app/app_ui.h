@@ -87,6 +87,8 @@ struct View {
 	f32        cam_target_zoom;
 	b32        cam_init;
 	b32        cam_fit_pending;
+	f32        drawn_x, drawn_y, drawn_zoom; // the camera the canvas was last drawn with: did it move
+	u64        ease_ns;  // the camera ease's last step (0 = not easing): its own clock, not the idle gap
 
 	//- table column layout
 	u8         column_order[UI_MAX_COLUMNS];
@@ -143,6 +145,7 @@ typedef enum UIOverlay {
 	UI_OVERLAY_DOC,     // multi-line documentation editor
 	UI_OVERLAY_MESSAGES,// :messages, the message history
 	UI_OVERLAY_MENU,    // a popup menu: right click, a pick list, colors
+	UI_OVERLAY_LINKS,   // auto-link review after :clone / :relink: check the proposed source links
 } UIOverlay;
 
 typedef enum EditTargetKind {
@@ -161,6 +164,7 @@ typedef enum EditTargetKind {
 	EDIT_MEMBER_LINE,   // "[vis] name : type [badge]"
 	EDIT_DIAGRAM_TITLE,
 	EDIT_NODE_LINK,     // "path/in/repo.c:42" or a url
+	EDIT_NODE_REPO,     // the node's own repo: url [ref]
 	EDIT_DIAGRAM_REPO,  // repo url (or a template with {path} {line} {ref})
 	EDIT_DIAGRAM_REF,   // branch / tag / commit
 	EDIT_DIAGRAM_ROOT,  // local checkout links resolve against
@@ -277,6 +281,7 @@ typedef enum MenuFn {
 	FN_RENAME, FN_DELETE, FN_DUPLICATE, FN_COPY, FN_PASTE, FN_OPEN_SOURCE, FN_SET_LINK, FN_DOC,
 	FN_ADD_NODE, FN_ADD_SHAPE, FN_ADD_TEXT, FN_ADD_ENTITY, FN_SELECT_ALL, FN_FIT, FN_REVERSE,
 	FN_EDIT_LABEL, FN_TOOL_LINE, FN_TOOL_PEN, FN_STRAIGHTEN, FN_FRONT, FN_BACK, FN_PLACE_SHAPE, FN_LABEL_RESET,
+	FN_CLONE, FN_SET_REPO, FN_RELINK,
 } MenuFn;
 
 typedef struct MenuItem MenuItem;
@@ -312,6 +317,65 @@ struct SearchResult {
 };
 
 #define UI_MAX_RESULTS 48
+
+// NOTE: setting a source link: every file under the link root (git ls-files, else a capped walk),
+// fuzzy matched against what is typed. the pool and the offsets are allocated once, on first use
+#define LINK_PICKER_MAX_FILES (1u << 15)
+#define LINK_PICKER_POOL      (4u << 20)
+#define LINK_PICKER_MAX_PICKS 200
+#define LINK_PICKER_SHOWN     10
+
+typedef struct LinkPicker LinkPicker;
+struct LinkPicker {
+	b32  active;
+	char root[1024];
+	char *pool;
+	u32  pool_used;
+	u32 *files;       // offsets into pool, each a 0 terminated path relative to root
+	u32  file_count;
+	b32  truncated;   // stopped at a cap: the list is not everything
+	b32  from_git;
+	u32  matches[LINK_PICKER_MAX_PICKS]; // file indices, best first
+	u32  match_count;
+	s32  cursor;      // -1 = nothing picked, enter keeps what is typed
+	s32  first;       // first row shown
+	u64  loaded_ns;   // when the list was read (0 = read it again)
+};
+
+// NOTE: one background job at a time (app_repo.cpp): a clone or fetch, then the auto-link scan, or the
+// file dialog. the worker thread owns everything but state until it sets JOB_DONE and wakes the loop
+typedef enum JobKind { JOB_NONE, JOB_CLONE, JOB_SCAN, JOB_FILE_DIALOG } JobKind;
+typedef enum JobState { JOB_IDLE, JOB_RUNNING, JOB_DONE } JobState;
+
+#define REPO_SCAN_MAX_NODES 256
+
+typedef struct LinkProposal LinkProposal;
+struct LinkProposal {
+	u32  node_id;          // DiagramNode.id: the node may move in the array while the job runs
+	char name[80];
+	char link[DIAGRAM_LINK_SIZE]; // "" = nothing found
+	char why[64];          // "struct MergeQueue", "file merge_queue.rs", ...
+	u32  score;
+	u32  alternatives;     // other places that matched as well (ambiguous: unchecked)
+	b32  checked;
+};
+
+typedef struct BgJob BgJob;
+struct BgJob {
+	u32          state;    // JobState, atomic
+	JobKind      kind;
+	char         cmd[3072];
+	char         fallback[3072]; // run when cmd fails (https clone -> ssh)
+	char         output[1024];   // the last lines the command printed
+	int          status;
+	char         root[1024];     // the clone
+	char         label[128];     // for messages: the repo
+	u32          owner_id;       // the node whose repo it is
+	b32          scan_after;     // clone, then scan
+	u32          files_scanned;
+	u32          count;          // nodes to link, then their proposals
+	LinkProposal proposals[REPO_SCAN_MAX_NODES];
+};
 
 typedef struct App App;
 struct App {
@@ -441,6 +505,10 @@ struct App {
 	s32            edit_index;  // node / edge / section / member / setting index
 	b32            edit_inline; // drawn inside the floating inspector's row instead of the modal box
 	b32            edit_drawn;  // the card drew the inline field this frame (else draw_overlay falls back)
+	LinkPicker     link_picker; // the file list under the link box while a source link is edited
+	BgJob          job;         // clone / scan / file dialog in the background
+	s32            links_cursor; // the auto-link review list
+	s32            links_first;
 
 	Menu           menu;
 	f32            anchor_x, anchor_y; // under the focused table's cursor row: where a pick list opens
@@ -492,6 +560,16 @@ struct App {
 	f32 frame_ms;
 	f32 fps;
 	b32 animating;
+	//- canvas scrolling: the touchpad gesture's canvas, its speed, and the glide after it (views + 1, 0 = none)
+	s32 scroll_capture;
+	u64 scroll_capture_ns; // the last scroll it took: a capture left behind (the view went away) times out
+	f32 scroll_vx, scroll_vy;
+	u64 scroll_last_ns;
+	f32 drag_vx, drag_vy;
+	u64 drag_last_ns;
+	s32 glide_view;
+	f32 glide_vx, glide_vy;
+	u64 glide_last_ns;
 	b32 ticking;
 	b32 quit;
 };

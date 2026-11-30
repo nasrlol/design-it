@@ -12,6 +12,8 @@ layout(push_constant) uniform PushConstants {
 	vec2  viewport;
 	float text_gamma; // < 1 bolder, > 1 thinner (settings: text weight)
 	float inv_atlas;
+	float bg_lum;     // the clear color's brightness
+	float pad0, pad1, pad2;
 } pc;
 
 layout(location = 0) out vec4 out_color;
@@ -104,8 +106,14 @@ void main()
 	float kind = v_params.w;
 
 	if(kind == KIND_GLYPH) {
+		// NOTE: blending happens in srgb, which thins light text on a dark background and thickens dark
+		// text on a light one. text lighter than the background takes the text weight setting (< 1 =
+		// bolder), darker text the inverse
 		float coverage = texture(atlas, v_uv).r;
-		coverage  = pow(coverage, pc.text_gamma);
+		vec3  rgb      = v_color.rgb / max(v_color.a, 1e-4);
+		float lum      = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+		float g        = max(pc.text_gamma, 0.05);
+		coverage  = pow(coverage, lum >= pc.bg_lum ? g : 1.0 / g);
 		out_color = v_color * coverage;
 		return;
 	}

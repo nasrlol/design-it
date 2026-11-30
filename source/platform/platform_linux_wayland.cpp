@@ -185,21 +185,53 @@ internal void wayland_pointer_button(void *data, struct wl_pointer *pointer, u32
 	}
 }
 
+// NOTE: scroll comes in pointer frames: axis_source, the axis values, maybe axis_stop, then frame.
+// the values are surface pixels for a touchpad (finger, continuous) and 10 per notch for a wheel.
+// so they wait for the frame, which says which it was. seats older than v5 send no frames: wheel
+internal void wayland_axis_flush(WaylandState *state)
+{
+	if(!state->axis_pending) return;
+	b32 precise = state->axis_source == WL_POINTER_AXIS_SOURCE_FINGER || state->axis_source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+	if(precise) {
+		state->input.scroll_px_x += state->axis_pending_x;
+		state->input.scroll_px_y += state->axis_pending_y;
+	}
+	// lists and menus keep scrolling in notches
+	state->input.scroll_x += state->axis_pending_x / 10.0f;
+	state->input.scroll_y += state->axis_pending_y / 10.0f;
+	state->axis_pending_x = state->axis_pending_y = 0.0f;
+	state->axis_pending   = false;
+}
+
 internal void wayland_pointer_axis(void *data, struct wl_pointer *pointer, u32 time, u32 axis, wl_fixed_t value)
 {
 	WaylandState *state = (WaylandState *)data;
 	state->input.changed = true;
-	if(axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
-		// NOTE: a wheel notch is 10 units on wlroots/libinput, touchpads send smaller deltas
-		state->input.scroll_y += (f32)wl_fixed_to_double(value) / 10.0f;
-	} else if(axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
-		state->input.scroll_x += (f32)wl_fixed_to_double(value) / 10.0f;
-	}
+	if(axis == WL_POINTER_AXIS_VERTICAL_SCROLL) state->axis_pending_y += (f32)wl_fixed_to_double(value);
+	else if(axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) state->axis_pending_x += (f32)wl_fixed_to_double(value);
+	state->axis_pending = true;
+	if(state->seat_version < 5) wayland_axis_flush(state);
 }
 
-internal void wayland_pointer_frame(void *data, struct wl_pointer *pointer) {}
-internal void wayland_pointer_axis_source(void *data, struct wl_pointer *pointer, u32 source) {}
-internal void wayland_pointer_axis_stop(void *data, struct wl_pointer *pointer, u32 time, u32 axis) {}
+internal void wayland_pointer_frame(void *data, struct wl_pointer *pointer)
+{
+	WaylandState *state = (WaylandState *)data;
+	wayland_axis_flush(state);
+	state->axis_source = WL_POINTER_AXIS_SOURCE_WHEEL;
+}
+
+internal void wayland_pointer_axis_source(void *data, struct wl_pointer *pointer, u32 source)
+{
+	((WaylandState *)data)->axis_source = source;
+}
+
+internal void wayland_pointer_axis_stop(void *data, struct wl_pointer *pointer, u32 time, u32 axis)
+{
+	WaylandState *state = (WaylandState *)data;
+	state->input.scroll_end = true;
+	state->input.changed    = true;
+}
+
 internal void wayland_pointer_axis_discrete(void *data, struct wl_pointer *pointer, u32 axis, s32 discrete) {}
 
 global_variable const struct wl_pointer_listener wayland_pointer_listener = {
@@ -594,7 +626,8 @@ internal void wayland_registry_global(void *data, struct wl_registry *registry, 
 		state->layer_shell_version = Min(version, 4u);
 		state->layer_shell         = (struct zwlr_layer_shell_v1 *)wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, state->layer_shell_version);
 	} else if(CstringIsMatch(interface, wl_seat_interface.name) && !state->seat) {
-		state->seat = (struct wl_seat *)wl_registry_bind(registry, name, &wl_seat_interface, Min(version, 5u));
+		state->seat_version = Min(version, 5u);
+		state->seat = (struct wl_seat *)wl_registry_bind(registry, name, &wl_seat_interface, state->seat_version);
 		wl_seat_add_listener(state->seat, &wayland_seat_listener, state);
 	} else if(CstringIsMatch(interface, zxdg_decoration_manager_v1_interface.name)) {
 		state->decoration_manager = (struct zxdg_decoration_manager_v1 *)wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, 1);
@@ -789,6 +822,9 @@ internal b32 wayland_window_pump(PlatformWindow *window, PlatformInput *input, s
 	state->input.scroll_x  = 0;
 	state->input.scroll_y  = 0;
 	state->input.pinch     = 0;
+	state->input.scroll_px_x = 0;
+	state->input.scroll_px_y = 0;
+	state->input.scroll_end  = false;
 	state->input.drop_count = 0;
 	state->input.changed   = false;
 

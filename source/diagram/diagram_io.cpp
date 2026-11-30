@@ -368,6 +368,8 @@ internal void dsl_emit_node(StrBuf *b, Diagram *d, s32 idx, u32 indent, const b8
 	if(n->tag[0])        strbuf_fmt(b, " tag=%s", n->tag);
 	if(n->color)         strbuf_fmt(b, " color=#%08X", n->color);
 	if(n->link[0])       { strbuf_fmt(b, " link="); dsl_emit_quoted(b, n->link); }
+	if(n->repo[0])       { strbuf_fmt(b, " repo="); dsl_emit_quoted(b, n->repo); }
+	if(n->repo_ref[0])   { strbuf_fmt(b, " ref="); dsl_emit_quoted(b, n->repo_ref); }
 	strbuf_fmt(b, " x=%.0f y=%.0f", n->x, n->y);
 	if(n->manual_size || n->kind == NODE_MODULE) strbuf_fmt(b, " w=%.0f h=%.0f", n->w, n->h);
 	if(n->collapsed) strbuf_fmt(b, " collapsed=1");
@@ -896,6 +898,8 @@ internal b32 dsl_parse(Diagram *d, String8 text, b32 append, b32 *out_has_positi
 				else if(!strcmp(key, "stereo"))    snprintf(nd->stereotype, sizeof(nd->stereotype), "%s", tok);
 				else if(!strcmp(key, "tag"))       snprintf(nd->tag, sizeof(nd->tag), "%s", tok);
 				else if(!strcmp(key, "link"))      snprintf(nd->link, sizeof(nd->link), "%s", tok);
+				else if(!strcmp(key, "repo"))      snprintf(nd->repo, sizeof(nd->repo), "%s", tok);
+				else if(!strcmp(key, "ref"))       snprintf(nd->repo_ref, sizeof(nd->repo_ref), "%s", tok);
 				else if(!strcmp(key, "x"))         { nd->x = (f32)atof(tok); has_positions = true; }
 				else if(!strcmp(key, "y"))         { nd->y = (f32)atof(tok); has_positions = true; }
 				else if(!strcmp(key, "w"))         { nd->w = (f32)atof(tok); nd->manual_size = true; }
@@ -1391,7 +1395,7 @@ internal b32 diagram_export_svg(Diagram *d, const char *path, const u32 *colors)
 		char stroke[16];
 		svg_color(stroke, sizeof(stroke), n->color ? n->color : colors[3]);
 		char url[1024] = {};
-		if(n->link[0]) diagram_link_url(d, n->link, url, sizeof(url));
+		if(n->link[0] || n->repo[0]) diagram_node_link_url(d, (s32)i, url, sizeof(url));
 		if(url[0]) { strbuf_fmt(&b, "<a href=\""); svg_escape(&b, url); strbuf_fmt(&b, "\" target=\"_blank\">\n"); }
 		strbuf_fmt(&b, "<g>");
 		String8 doc = diagram_doc(d, n->doc_off, n->doc_len);

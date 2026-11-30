@@ -11,6 +11,8 @@ layout(push_constant) uniform PushConstants {
 	vec2  viewport;
 	float text_gamma;
 	float inv_atlas;  // 1 / atlas size in pixels
+	float bg_lum;     // the clear color's brightness
+	float pad0, pad1, pad2;
 } pc;
 
 layout(location = 0) out vec2 v_local;  // shape-local position

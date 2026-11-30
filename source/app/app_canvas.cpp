@@ -1,3 +1,30 @@
+//- canvas text: scaled exactly with the zoom (see draw_text_scaled), never pixel-stepped
+#define canvas_text        draw_text_scaled
+#define canvas_text_fit    draw_text_fit_scaled
+#define canvas_measure     font_measure_scaled
+#define canvas_line_height font_line_height_scaled
+
+// NOTE: like ui_baseline, without rounding to the pixel: the text moves with its box
+// NOTE: the canvas's base sizes, scaled by the zoom. whole pixels, so 100% looks like it always did
+// (the small ui size defaults to 11.5, the canvas showed it as 12)
+#define CANVAS_FONT       roundf(UI_FONT)
+#define CANVAS_FONT_SMALL roundf(UI_FONT_SMALL)
+
+// NOTE: detail that only shows from some zoom up fades in around that zoom (85% to 115% of it)
+// instead of popping on. 0 = hidden (skip drawing), 1 = full
+internal f32 lod_fade(f32 z, f32 at)
+{
+	f32 t = Clamp((z - at * 0.85f) / (at * 0.30f), 0.0f, 1.0f);
+	return t * t * (3.0f - 2.0f * t);
+}
+
+internal f32 canvas_baseline(App *app, FontKind kind, f32 size, f32 y0, f32 height)
+{
+	f32 line   = font_line_height_scaled(&app->fonts, kind, size);
+	f32 ascent = font_ascent_scaled(&app->fonts, kind, size);
+	return y0 + (height - line) * 0.5f + ascent;
+}
+
 //- infinite Vulkan 2D diagram canvas
 
 internal inline Vec2f canvas_w2s(View *view, Rect rect, f32 wx, f32 wy)
@@ -147,27 +174,27 @@ internal void node_marker_rects(App *app, View *view, Rect rect, s32 node_index,
 	FontSystem  *fonts = &app->fonts;
 	f32          z     = view->cam_zoom;
 	*doc_r = *link_r = Rect{0, 0, 0, 0};
-	if(!n->doc_len && !n->link[0]) return;
+	if(!n->doc_len && !n->link[0] && !n->repo[0]) return;
 	Vec2f p0 = canvas_w2s(view, rect, n->x, n->y);
 	Vec2f p1 = canvas_w2s(view, rect, n->x + n->w, n->y + n->h);
-	f32 sfont = Clamp(floorf(UI_FONT_SMALL * z + 0.5f), 7.5f, 18.0f);
+	f32 sfont = CANVAS_FONT_SMALL * z;
 	f32 size  = Clamp(13.0f * z, 9.0f, 18.0f);
 	f32 hh    = n->header_h * z;
 	f32 right, cy;
 	if(n->kind == NODE_MODULE) {
-		f32 bw = font_measure(fonts, FONT_MONO, sfont * 0.88f, str8((char *)"MODULE"));
+		f32 bw = canvas_measure(fonts, FONT_MONO, sfont * 0.88f, str8((char *)"MODULE"));
 		right = p1.x - bw - 14.0f * z;
 		cy    = p0.y + hh * 0.5f;
 	} else if(node_kind_is_lifeline(n->kind) || n->kind == NODE_SHAPE) {
 		right = p1.x - 4.0f * z;
 		cy    = p0.y + size * 0.5f + 4.0f * z;
 	} else {
-		f32 bw = font_measure(fonts, FONT_MONO, sfont * 0.85f, str8((char *)node_kind_badge(n->kind)));
+		f32 bw = canvas_measure(fonts, FONT_MONO, sfont * 0.85f, str8((char *)node_kind_badge(n->kind)));
 		right = p1.x - bw - 9.0f * z * 0.8f - 6.0f * z;
 		f32 title_h = n->stereotype[0] ? 24.0f * z : Min(hh, p1.y - p0.y);
 		cy = p0.y + (n->stereotype[0] ? 2.0f * z : 0.0f) + title_h * 0.5f;
 	}
-	if(n->link[0]) {
+	if(n->link[0] || n->repo[0]) {
 		*link_r = Rect{right - size, cy - size * 0.5f, right, cy + size * 0.5f};
 		right  -= size + 3.0f * z;
 	}
@@ -250,9 +277,11 @@ internal void draw_canvas_lifeline(App *app, View *view, Rect rect, s32 node_ind
 	u32          line  = color_alpha(sel ? COLOR_ACCENT : (hov ? COLOR_FOCUS_EDGE : COLOR_TEXT_FAINT), alpha_scale);
 	draw_line_dashed(d, cx, nr.y0 + hh, cx, nr.y1, (sel ? 1.8f : 1.2f) * Clamp(z, 0.7f, 1.4f), 9.0f * Clamp(z, 0.6f, 1.5f), 0.0f, line);
 
-	f32 fsize = Clamp(floorf(UI_FONT * z + 0.5f), 8.0f, 22.0f);
-	f32 sfont = Clamp(floorf(UI_FONT_SMALL * z + 0.5f), 7.5f, 18.0f);
-	b32 text  = z >= 0.24f;
+	f32 fsize = CANVAS_FONT * z;
+	f32 sfont = CANVAS_FONT_SMALL * z;
+	f32 tfade = ui_theme.lod_enabled ? lod_fade(z, 0.26f) : 1.0f; // from 0.22, where the plain-box view ends
+	b32 text  = tfade > 0.0f;
+	f32 talpha = alpha_scale * tfade;
 	if(n->kind == NODE_ACTOR) {
 		u32 col = color_alpha(sel ? COLOR_ACCENT : accent, alpha_scale);
 		f32 t   = 1.6f * Clamp(z, 0.7f, 1.4f);
@@ -264,13 +293,13 @@ internal void draw_canvas_lifeline(App *app, View *view, Rect rect, s32 node_ind
 		draw_line_dashed(d, cx, hy + 24.0f * z, cx + 9.0f * z, hy + 36.0f * z, t, 0.0f, 0.0f, col);
 		if(text) {
 			String8 name = str8(n->name);
-			f32 tw = Min(font_measure(fonts, FONT_SEMIBOLD, fsize, name), rect_w(nr));
+			f32 tw = Min(canvas_measure(fonts, FONT_SEMIBOLD, fsize, name), rect_w(nr));
 			f32 ny = nr.y0 + 46.0f * z;
-			draw_text_fit(d, fonts, FONT_SEMIBOLD, fsize, cx - tw * 0.5f, ui_baseline(app, FONT_SEMIBOLD, fsize, ny, 16.0f * z), rect_w(nr), name, color_alpha(sel ? COLOR_ACCENT : COLOR_TEXT, alpha_scale));
+			canvas_text_fit(d, fonts, FONT_SEMIBOLD, fsize, cx - tw * 0.5f, canvas_baseline(app, FONT_SEMIBOLD, fsize, ny, 16.0f * z), rect_w(nr), name, color_alpha(sel ? COLOR_ACCENT : COLOR_TEXT, talpha));
 			if(n->stereotype[0]) {
 				String8 st = str8(n->stereotype);
-				f32 sw = Min(font_measure(fonts, FONT_MONO, sfont * 0.85f, st), rect_w(nr));
-				draw_text_fit(d, fonts, FONT_MONO, sfont * 0.85f, cx - sw * 0.5f, ui_baseline(app, FONT_MONO, sfont * 0.85f, ny + 14.0f * z, 14.0f * z), rect_w(nr), st, color_alpha(COLOR_TEXT_DIM, alpha_scale));
+				f32 sw = Min(canvas_measure(fonts, FONT_MONO, sfont * 0.85f, st), rect_w(nr));
+				canvas_text_fit(d, fonts, FONT_MONO, sfont * 0.85f, cx - sw * 0.5f, canvas_baseline(app, FONT_MONO, sfont * 0.85f, ny + 14.0f * z, 14.0f * z), rect_w(nr), st, color_alpha(COLOR_TEXT_DIM, talpha));
 			}
 		}
 	} else {
@@ -281,14 +310,14 @@ internal void draw_canvas_lifeline(App *app, View *view, Rect rect, s32 node_ind
 		draw_border(d, hdr, color_alpha(sel ? COLOR_ACCENT : (hov ? COLOR_FOCUS_EDGE : COLOR_PANEL_EDGE), alpha_scale), 0, sel ? 1.8f : 1.0f);
 		if(text) {
 			String8 name = str8(n->name);
-			f32 tw = Min(font_measure(fonts, FONT_SEMIBOLD, fsize, name), rect_w(hdr) - 16.0f * z);
+			f32 tw = Min(canvas_measure(fonts, FONT_SEMIBOLD, fsize, name), rect_w(hdr) - 16.0f * z);
 			f32 title_h = n->stereotype[0] ? 26.0f * z : hh;
-			draw_text_fit(d, fonts, FONT_SEMIBOLD, fsize, cx - tw * 0.5f, ui_baseline(app, FONT_SEMIBOLD, fsize, hdr.y0 + (n->stereotype[0] ? 2.0f * z : 0.0f), title_h),
-			              rect_w(hdr) - 16.0f * z, name, color_alpha(sel ? COLOR_ACCENT : COLOR_TEXT, alpha_scale));
+			canvas_text_fit(d, fonts, FONT_SEMIBOLD, fsize, cx - tw * 0.5f, canvas_baseline(app, FONT_SEMIBOLD, fsize, hdr.y0 + (n->stereotype[0] ? 2.0f * z : 0.0f), title_h),
+			              rect_w(hdr) - 16.0f * z, name, color_alpha(sel ? COLOR_ACCENT : COLOR_TEXT, talpha));
 			if(n->stereotype[0]) {
 				String8 st = str8(n->stereotype);
-				f32 sw = Min(font_measure(fonts, FONT_MONO, sfont * 0.85f, st), rect_w(hdr) - 16.0f * z);
-				draw_text_fit(d, fonts, FONT_MONO, sfont * 0.85f, cx - sw * 0.5f, ui_baseline(app, FONT_MONO, sfont * 0.85f, hdr.y0 + 22.0f * z, 18.0f * z), rect_w(hdr) - 16.0f * z, st, color_alpha(COLOR_TEXT_DIM, alpha_scale));
+				f32 sw = Min(canvas_measure(fonts, FONT_MONO, sfont * 0.85f, st), rect_w(hdr) - 16.0f * z);
+				canvas_text_fit(d, fonts, FONT_MONO, sfont * 0.85f, cx - sw * 0.5f, canvas_baseline(app, FONT_MONO, sfont * 0.85f, hdr.y0 + 22.0f * z, 18.0f * z), rect_w(hdr) - 16.0f * z, st, color_alpha(COLOR_TEXT_DIM, talpha));
 			}
 		}
 	}
@@ -449,23 +478,26 @@ internal void draw_canvas_edge(App *app, View *view, Rect rect, s32 edge_index, 
 		}
 	}
 
-	// heads (skipped only when zoomed extremely far out)
-	if(z >= 0.22f) {
+	// heads (fade out only when zoomed extremely far out)
+	if(lod_fade(z, 0.22f) > 0.0f) {
+		f32   hf = lod_fade(z, 0.22f);
 		f32   k  = Clamp(z, 0.55f, 1.35f) * Max(1.0f, sqrtf(es.width / 1.35f));
 		Vec2f s0 = canvas_w2s(view, rect, ep.points[0].x, ep.points[0].y);
 		Vec2f s1 = canvas_w2s(view, rect, ep.points[ep.point_count - 1].x, ep.points[ep.point_count - 1].y);
-		u32   bg = color_alpha(COLOR_BG, alpha_scale);
-		draw_edge_head(d, es.src_head, s0, ep.src_dir, k, thick, col, bg);
-		draw_edge_head(d, es.dst_head, s1, Vec2f{-ep.dst_dir.x, -ep.dst_dir.y}, k, thick, col, bg);
+		u32   bg = color_alpha(COLOR_BG, alpha_scale * hf);
+		draw_edge_head(d, es.src_head, s0, ep.src_dir, k, thick, color_alpha(col, hf), bg);
+		draw_edge_head(d, es.dst_head, s1, Vec2f{-ep.dst_dir.x, -ep.dst_dir.y}, k, thick, color_alpha(col, hf), bg);
 	}
 
 	// Edge label & multiplicities (full LOD)
-	if(ui_theme.show_edge_labels && z >= 0.30f) {
-		f32 fsize = Clamp(floorf(UI_FONT_SMALL * z + 0.5f), 8.0f, 18.0f);
+	f32 label_outer = alpha_scale;
+	if(ui_theme.show_edge_labels && lod_fade(z, 0.30f) > 0.0f) {
+		f32 alpha_scale = label_outer * lod_fade(z, 0.30f);
+		f32 fsize = CANVAS_FONT_SMALL * z;
 		if(e->label[0]) {
 			String8 lbl = str8(e->label);
-			f32     tw  = font_measure(fonts, FONT_MONO, fsize, lbl);
-			f32     lh  = font_line_height(fonts, FONT_MONO, fsize) + 4.0f;
+			f32     tw  = canvas_measure(fonts, FONT_MONO, fsize, lbl);
+			f32     lh  = canvas_line_height(fonts, FONT_MONO, fsize) + 4.0f;
 			Vec2f   lp  = canvas_w2s(view, rect, ep.label_pos.x, ep.label_pos.y);
 			// NOTE: a self message's label starts right of its loop instead of sitting on it
 			if(e->src == e->dst && diagram_edge_is_message(dia, edge_index)) lp.x += tw * 0.5f + 6.0f;
@@ -499,15 +531,15 @@ internal void draw_canvas_edge(App *app, View *view, Rect rect, s32 edge_index, 
 			draw_rect(d, pill, color_alpha(COLOR_BG, 0.90f * alpha_scale), 0);
 			if(e->doc_len && !app->exporting) draw_rect(d, Rect{pill.x1 - 3.0f, pill.y0, pill.x1, pill.y0 + 3.0f}, color_alpha(COLOR_ACCENT, alpha_scale), 0);
 			if(sel) draw_border(d, pill, color_alpha(COLOR_ACCENT, 0.65f), 0, 1.0f);
-			draw_text(d, fonts, FONT_MONO, fsize, pill.x0 + 6.0f, ui_baseline(app, FONT_MONO, fsize, pill.y0, lh), lbl, color_alpha(sel ? COLOR_ACCENT : COLOR_TEXT_DIM, alpha_scale));
+			canvas_text(d, fonts, FONT_MONO, fsize, pill.x0 + 6.0f, canvas_baseline(app, FONT_MONO, fsize, pill.y0, lh), lbl, color_alpha(sel ? COLOR_ACCENT : COLOR_TEXT_DIM, alpha_scale));
 		}
 		if(e->src_mult[0]) {
 			Vec2f mp = canvas_w2s(view, rect, ep.src_mult_pos.x, ep.src_mult_pos.y);
-			draw_text(d, fonts, FONT_MONO, fsize * 0.9f, mp.x, mp.y, str8(e->src_mult), color_alpha(COLOR_TEXT_FAINT, alpha_scale));
+			canvas_text(d, fonts, FONT_MONO, fsize * 0.9f, mp.x, mp.y, str8(e->src_mult), color_alpha(COLOR_TEXT_FAINT, alpha_scale));
 		}
 		if(e->dst_mult[0]) {
 			Vec2f mp = canvas_w2s(view, rect, ep.dst_mult_pos.x, ep.dst_mult_pos.y);
-			draw_text(d, fonts, FONT_MONO, fsize * 0.9f, mp.x, mp.y, str8(e->dst_mult), color_alpha(COLOR_TEXT_FAINT, alpha_scale));
+			canvas_text(d, fonts, FONT_MONO, fsize * 0.9f, mp.x, mp.y, str8(e->dst_mult), color_alpha(COLOR_TEXT_FAINT, alpha_scale));
 		}
 	}
 }
@@ -528,12 +560,12 @@ internal u32 canvas_wrap(FontSystem *fonts, FontKind font, f32 size, String8 tex
 			u64 next = end;
 			while(next < text.size && text.data[next] == ' ') ++next;
 			while(next < text.size && text.data[next] != ' ' && text.data[next] != '\n') ++next;
-			if(font_measure(fonts, font, size, ToString8Size(text.data + at, next - at)) > max_w && fit > at) break;
+			if(canvas_measure(fonts, font, size, ToString8Size(text.data + at, next - at)) > max_w && fit > at) break;
 			fit = end = next;
-			if(font_measure(fonts, font, size, ToString8Size(text.data + at, next - at)) > max_w) {
+			if(canvas_measure(fonts, font, size, ToString8Size(text.data + at, next - at)) > max_w) {
 				// one word longer than the line: cut it
 				u64 cut = at + 1;
-				while(cut < next && font_measure(fonts, font, size, ToString8Size(text.data + at, cut + 1 - at)) <= max_w) ++cut;
+				while(cut < next && canvas_measure(fonts, font, size, ToString8Size(text.data + at, cut + 1 - at)) <= max_w) ++cut;
 				fit = end = cut;
 				break;
 			}
@@ -637,8 +669,8 @@ internal void draw_canvas_shape(App *app, View *view, Rect rect, s32 node_index,
 		Rect     tr    = shape_text_rect(n, nr, z);
 		FontKind font  = (n->shape == SHAPE_TEXT) ? FONT_REGULAR : FONT_SEMIBOLD;
 		f32      ns    = fs * 0.85f;
-		f32      lh    = font_line_height(fonts, font, fs) * 1.05f;
-		f32      nlh   = font_line_height(fonts, FONT_REGULAR, ns) * 1.05f;
+		f32      lh    = canvas_line_height(fonts, font, fs) * 1.05f;
+		f32      nlh   = canvas_line_height(fonts, FONT_REGULAR, ns) * 1.05f;
 		String8  lines[48], notes[24];
 		u32      nl    = canvas_wrap(fonts, font, fs, node_text(dia, n), Max(rect_w(tr), 8.0f), lines, ArrayCount(lines));
 		u32      nn    = n->note[0] ? canvas_wrap(fonts, FONT_REGULAR, ns, str8(n->note), Max(rect_w(tr), 8.0f), notes, ArrayCount(notes)) : 0;
@@ -653,14 +685,14 @@ internal void draw_canvas_shape(App *app, View *view, Rect rect, s32 node_index,
 			FontKind f      = is_note ? FONT_REGULAR : font;
 			f32     size    = is_note ? ns : fs;
 			f32     step    = is_note ? nlh : lh;
-			f32     tw      = font_measure(fonts, f, size, t);
+			f32     tw      = canvas_measure(fonts, f, size, t);
 			f32     x       = (align == TEXT_ALIGN_LEFT) ? tr.x0 : ((align == TEXT_ALIGN_RIGHT) ? tr.x1 - tw : (tr.x0 + tr.x1 - tw) * 0.5f);
-			draw_text(d, fonts, f, size, x, ui_baseline(app, f, size, y, step), t, is_note ? color_alpha(n->text_color ? n->text_color : COLOR_TEXT_DIM, alpha_scale) : tcol);
+			canvas_text(d, fonts, f, size, x, canvas_baseline(app, f, size, y, step), t, is_note ? color_alpha(n->text_color ? n->text_color : COLOR_TEXT_DIM, alpha_scale) : tcol);
 			y += step;
 		}
 		draw_clip_pop(d);
 	}
-	if(z >= 0.30f) draw_node_markers(app, view, rect, node_index, alpha_scale);
+	if(lod_fade(z, 0.30f) > 0.0f) draw_node_markers(app, view, rect, node_index, alpha_scale * lod_fade(z, 0.30f));
 	draw_node_handles(app, nr, node_index, sel, z, alpha_scale);
 }
 
@@ -763,17 +795,19 @@ internal void draw_canvas_node(App *app, View *view, Rect rect, s32 node_index, 
 		if(n->border_style == BORDER_DASHED) draw_dashed_rect_border(d, nr, sel ? 1.6f : 1.1f, 10.0f * Clamp(z, 0.6f, 1.4f), bcol);
 		else draw_border(d, nr, bcol, 0, sel ? 1.6f : 1.1f);
 
-		if(z >= 0.30f) {
-			f32 fsize = Clamp(floorf(UI_FONT * z + 0.5f), 8.0f, 22.0f);
-			f32 sfont = Clamp(floorf(UI_FONT_SMALL * z + 0.5f), 7.5f, 18.0f);
-			f32 base  = ui_baseline(app, FONT_SEMIBOLD, fsize, hdr.y0, rect_h(hdr));
+		f32 module_outer = alpha_scale;
+		if(lod_fade(z, 0.30f) > 0.0f) {
+			f32 alpha_scale = module_outer * lod_fade(z, 0.30f);
+			f32 fsize = CANVAS_FONT * z;
+			f32 sfont = CANVAS_FONT_SMALL * z;
+			f32 base  = canvas_baseline(app, FONT_SEMIBOLD, fsize, hdr.y0, rect_h(hdr));
 			f32 x     = hdr.x0 + 10.0f * z;
-			draw_text(d, fonts, FONT_MONO, sfont, x, base, str8(n->collapsed ? "[+]" : "[-]"), color_alpha(COLOR_TEXT_DIM, alpha_scale));
+			canvas_text(d, fonts, FONT_MONO, sfont, x, base, str8(n->collapsed ? "[+]" : "[-]"), color_alpha(COLOR_TEXT_DIM, alpha_scale));
 			x += 24.0f * z;
-			draw_text_fit(d, fonts, FONT_SEMIBOLD, fsize, x, base, rect_w(hdr) - 76.0f * z, str8(n->name), color_alpha(COLOR_TEXT, alpha_scale));
+			canvas_text_fit(d, fonts, FONT_SEMIBOLD, fsize, x, base, rect_w(hdr) - 76.0f * z, str8(n->name), color_alpha(COLOR_TEXT, alpha_scale));
 			String8 badge = str8("MODULE");
-			f32 bw = font_measure(fonts, FONT_MONO, sfont * 0.88f, badge);
-			draw_text(d, fonts, FONT_MONO, sfont * 0.88f, hdr.x1 - bw - 8.0f * z, base, badge, color_alpha(COLOR_TEXT_FAINT, alpha_scale));
+			f32 bw = canvas_measure(fonts, FONT_MONO, sfont * 0.88f, badge);
+			canvas_text(d, fonts, FONT_MONO, sfont * 0.88f, hdr.x1 - bw - 8.0f * z, base, badge, color_alpha(COLOR_TEXT_FAINT, alpha_scale));
 			draw_node_markers(app, view, rect, node_index, alpha_scale);
 		}
 		if(sel) {
@@ -812,34 +846,38 @@ internal void draw_canvas_node(App *app, View *view, Rect rect, s32 node_index, 
 		draw_triangle(d, Rect{nr.x1 - f, nr.y0, nr.x1, nr.y0 + f}, color_alpha(COLOR_FOCUS_EDGE, 0.5f * alpha_scale));
 	}
 
-	// Header text & badge
-	f32 fsize = Clamp(floorf(UI_FONT * z + 0.5f), 8.0f, 22.0f);
-	f32 sfont = Clamp(floorf(UI_FONT_SMALL * z + 0.5f), 7.5f, 18.0f);
+	// Header text & badge: fades in from 0.22, where the plain-box view ends
+	f32 fsize = CANVAS_FONT * z;
+	f32 sfont = CANVAS_FONT_SMALL * z;
+	f32 header_outer = alpha_scale;
 	{
+		f32 alpha_scale = header_outer * (ui_theme.lod_enabled ? lod_fade(z, 0.26f) : 1.0f);
 		String8 badge = str8(node_kind_badge(n->kind));
-		f32     bw    = font_measure(fonts, FONT_MONO, sfont * 0.85f, badge);
+		f32     bw    = canvas_measure(fonts, FONT_MONO, sfont * 0.85f, badge);
 		f32     pad   = 9.0f * z;
 		f32     title_h = n->stereotype[0] ? (24.0f * z) : hh;
-		f32     tbase   = ui_baseline(app, FONT_SEMIBOLD, fsize, hdr.y0 + (n->stereotype[0] ? 2.0f * z : 0.0f), title_h);
-		draw_text_fit(d, fonts, FONT_SEMIBOLD, fsize, hdr.x0 + pad + (n->kind == NODE_ENUM ? 4.0f * z : 0.0f), tbase,
+		f32     tbase   = canvas_baseline(app, FONT_SEMIBOLD, fsize, hdr.y0 + (n->stereotype[0] ? 2.0f * z : 0.0f), title_h);
+		canvas_text_fit(d, fonts, FONT_SEMIBOLD, fsize, hdr.x0 + pad + (n->kind == NODE_ENUM ? 4.0f * z : 0.0f), tbase,
 		              rect_w(hdr) - bw - pad * 2.5f, str8(n->name), color_alpha(sel ? COLOR_ACCENT : COLOR_TEXT, alpha_scale));
-		draw_text(d, fonts, FONT_MONO, sfont * 0.85f, hdr.x1 - bw - pad * 0.8f, tbase, badge, color_alpha(accent, 0.85f * alpha_scale));
-		if(n->stereotype[0] && z >= 0.30f) {
-			f32 sbase = ui_baseline(app, FONT_MONO, sfont * 0.88f, hdr.y0 + 22.0f * z, 18.0f * z);
-			draw_text_fit(d, fonts, FONT_MONO, sfont * 0.88f, hdr.x0 + pad, sbase, rect_w(hdr) - pad * 2.0f, str8(n->stereotype), color_alpha(COLOR_TEXT_DIM, alpha_scale));
+		canvas_text(d, fonts, FONT_MONO, sfont * 0.85f, hdr.x1 - bw - pad * 0.8f, tbase, badge, color_alpha(accent, 0.85f * alpha_scale));
+		if(n->stereotype[0] && lod_fade(z, 0.30f) > 0.0f) {
+			f32 sbase = canvas_baseline(app, FONT_MONO, sfont * 0.88f, hdr.y0 + 22.0f * z, 18.0f * z);
+			canvas_text_fit(d, fonts, FONT_MONO, sfont * 0.88f, hdr.x0 + pad, sbase, rect_w(hdr) - pad * 2.0f, str8(n->stereotype), color_alpha(COLOR_TEXT_DIM, alpha_scale * lod_fade(z, 0.30f)));
 		}
-		if(z >= 0.30f) draw_node_markers(app, view, rect, node_index, alpha_scale);
+		if(lod_fade(z, 0.30f) > 0.0f) draw_node_markers(app, view, rect, node_index, alpha_scale * lod_fade(z, 0.30f));
 	}
 
 	// Compact LOD: stop before compartments
-	b32 full_lod = (!ui_theme.lod_enabled || z >= 0.28f);
-	if(!n->collapsed && full_lod) {
+	f32 compart_fade  = ui_theme.lod_enabled ? lod_fade(z, 0.28f) : 1.0f;
+	f32 compart_outer = alpha_scale;
+	if(!n->collapsed && compart_fade > 0.0f) {
+		f32 alpha_scale = compart_outer * compart_fade;
 		f32 y = hdr.y1;
 		f32 pad = 9.0f * z;
 		if(n->note[0]) {
 			draw_rect(d, Rect{nr.x0, y, nr.x1, y + 1.0f}, color_alpha(COLOR_PANEL_EDGE, alpha_scale), 0);
 			f32 nh = 24.0f * z;
-			draw_text_fit(d, fonts, FONT_REGULAR, sfont, nr.x0 + pad, ui_baseline(app, FONT_REGULAR, sfont, y, nh), rect_w(nr) - pad * 2.0f, str8(n->note), color_alpha(COLOR_TEXT_DIM, alpha_scale));
+			canvas_text_fit(d, fonts, FONT_REGULAR, sfont, nr.x0 + pad, canvas_baseline(app, FONT_REGULAR, sfont, y, nh), rect_w(nr) - pad * 2.0f, str8(n->note), color_alpha(COLOR_TEXT_DIM, alpha_scale));
 			y += nh;
 		}
 		for(s32 s = n->first_section; s >= 0; s = dia->sections[s].next) {
@@ -854,9 +892,9 @@ internal void draw_canvas_node(App *app, View *view, Rect rect, s32 node_index, 
 				draw_rect(d, srow, COLOR_HOVER, 0);
 				draw_rect(d, Rect{srow.x0, srow.y0, srow.x0 + 2.0f, srow.y1}, COLOR_ACCENT, 0);
 			}
-			f32 sb = ui_baseline(app, FONT_MONO, sfont * 0.85f, y, sh);
-			draw_text(d, fonts, FONT_MONO, sfont * 0.85f, nr.x0 + pad, sb, str8(sec->collapsed ? "+" : "-"), color_alpha(COLOR_TEXT_FAINT, alpha_scale));
-			draw_text_fit(d, fonts, FONT_MONO, sfont * 0.85f, nr.x0 + pad + 11.0f * z, sb, rect_w(nr) - pad * 2.0f - 12.0f * z, str8(sec->title), color_alpha(COLOR_TEXT_DIM, alpha_scale));
+			f32 sb = canvas_baseline(app, FONT_MONO, sfont * 0.85f, y, sh);
+			canvas_text(d, fonts, FONT_MONO, sfont * 0.85f, nr.x0 + pad, sb, str8(sec->collapsed ? "+" : "-"), color_alpha(COLOR_TEXT_FAINT, alpha_scale));
+			canvas_text_fit(d, fonts, FONT_MONO, sfont * 0.85f, nr.x0 + pad + 11.0f * z, sb, rect_w(nr) - pad * 2.0f - 12.0f * z, str8(sec->title), color_alpha(COLOR_TEXT_DIM, alpha_scale));
 			}
 			y += sh;
 
@@ -864,7 +902,7 @@ internal void draw_canvas_node(App *app, View *view, Rect rect, s32 node_index, 
 				f32 mh = 20.0f * z;
 				for(s32 m = sec->first_member; m >= 0; m = dia->members[m].next) {
 					NodeMember *mem = &dia->members[m];
-					f32 mb = ui_baseline(app, FONT_MONO, sfont, y, mh);
+					f32 mb = canvas_baseline(app, FONT_MONO, sfont, y, mh);
 					Rect mrow = {nr.x0 + 1.0f, y, nr.x1 - 1.0f, y + mh};
 					if(here && app->canvas_mouse_y >= mrow.y0 && app->canvas_mouse_y < mrow.y1) hover_set(app, HOVER_MEMBER, m, node_index);
 					if(!app->exporting && app->hover.kind == HOVER_MEMBER && app->hover.index == m) {
@@ -875,23 +913,23 @@ internal void draw_canvas_node(App *app, View *view, Rect rect, s32 node_index, 
 					if(mem->visibility) {
 						char vbuf[2] = {mem->visibility, 0};
 						u32  vcol = (mem->visibility == '+') ? accent : ((mem->visibility == '-') ? COLOR_TEXT_FAINT : COLOR_TEXT_DIM);
-						draw_text(d, fonts, FONT_MONO, sfont, mx, mb, str8(vbuf), color_alpha(vcol, alpha_scale));
+						canvas_text(d, fonts, FONT_MONO, sfont, mx, mb, str8(vbuf), color_alpha(vcol, alpha_scale));
 						mx += 12.0f * z;
 					}
 					// badge on the right if present
 					f32 right_limit = nr.x1 - pad;
 					if(mem->badge[0]) {
 						String8 bg = str8(mem->badge);
-						f32     gw = font_measure(fonts, FONT_MONO, sfont * 0.82f, bg) + 8.0f * z;
+						f32     gw = canvas_measure(fonts, FONT_MONO, sfont * 0.82f, bg) + 8.0f * z;
 						Rect    br = {right_limit - gw, y + 3.0f * z, right_limit, y + mh - 3.0f * z};
 						draw_rect(d, br, color_alpha(COLOR_TRACK, alpha_scale), 0);
-						draw_text(d, fonts, FONT_MONO, sfont * 0.82f, br.x0 + 4.0f * z, ui_baseline(app, FONT_MONO, sfont * 0.82f, br.y0, rect_h(br)), bg, color_alpha(COLOR_TEXT_DIM, alpha_scale));
+						canvas_text(d, fonts, FONT_MONO, sfont * 0.82f, br.x0 + 4.0f * z, canvas_baseline(app, FONT_MONO, sfont * 0.82f, br.y0, rect_h(br)), bg, color_alpha(COLOR_TEXT_DIM, alpha_scale));
 						right_limit = br.x0 - 6.0f * z;
 					}
-					f32 nw = draw_text_fit(d, fonts, FONT_MONO, sfont, mx, mb, Max(right_limit - mx, 10.0f), str8(mem->name), color_alpha(COLOR_TEXT, alpha_scale));
+					f32 nw = canvas_text_fit(d, fonts, FONT_MONO, sfont, mx, mb, Max(right_limit - mx, 10.0f), str8(mem->name), color_alpha(COLOR_TEXT, alpha_scale));
 					if(mem->type[0] && mx + nw + 10.0f * z < right_limit) {
 						f32 tx = mx + nw + 6.0f * z;
-						draw_text_fit(d, fonts, FONT_MONO, sfont * 0.92f, tx, mb, right_limit - tx, str8(mem->type), color_alpha(COLOR_TEXT_DIM, alpha_scale));
+						canvas_text_fit(d, fonts, FONT_MONO, sfont * 0.92f, tx, mb, right_limit - tx, str8(mem->type), color_alpha(COLOR_TEXT_DIM, alpha_scale));
 					}
 					y += mh;
 				}
@@ -1401,6 +1439,137 @@ internal void toolbar_icon(App *app, u32 b, Rect r, u32 col)
 	}
 }
 
+//- touchpad and mouse panning
+// NOTE: a touchpad pans 1:1 with the fingers, a wheel 48 px a notch. a touchpad gesture that starts
+// on the canvas keeps the canvas until the fingers lift, even when the card, the minimap or the
+// toolbar slides under the pointer. lifting the fingers (or letting go of a drag pan) mid motion
+// keeps it going and slows it down, like a phone
+
+#define CANVAS_GLIDE_DECAY  4.5f   // 1/s: the speed falls to 1/e in 220 ms, the glide covers speed / decay
+#define CANVAS_GLIDE_MIN    120.0f // px/s: slower than this when the fingers lift is a stop, not a fling
+#define CANVAS_GLIDE_MAX    6000.0f
+#define CANVAS_GLIDE_STALE  0.06f  // s: the fingers rested this long before lifting: no glide
+#define CANVAS_TOUCHPAD_GAIN 1.2f  // touchpad pan: screen px per finger px (1 = exactly under the fingers)
+
+// NOTE: speed in screen px/s from this frame's movement, smoothed. a gap means a new gesture
+internal void canvas_track_velocity(f32 *vx, f32 *vy, u64 *last_ns, f32 dx, f32 dy)
+{
+	if(dx == 0.0f && dy == 0.0f) return;
+	u64 now = time_now_ns();
+	f32 dt  = *last_ns ? (f32)((f64)(now - *last_ns) / 1e9) : 1.0f;
+	if(dt > 0.1f) { *vx = 0.0f; *vy = 0.0f; }
+	else {
+		dt = Max(dt, 1.0f / 250.0f);
+		*vx += (dx / dt - *vx) * 0.5f;
+		*vy += (dy / dt - *vy) * 0.5f;
+	}
+	*last_ns = now;
+}
+
+internal void canvas_glide_start(App *app, s32 vi, f32 vx, f32 vy, u64 last_ns)
+{
+	f32 since = last_ns ? (f32)((f64)(time_now_ns() - last_ns) / 1e9) : 1.0f;
+	f32 speed = sqrtf(vx * vx + vy * vy);
+	if(since > CANVAS_GLIDE_STALE || speed < CANVAS_GLIDE_MIN) return;
+	if(speed > CANVAS_GLIDE_MAX) { vx *= CANVAS_GLIDE_MAX / speed; vy *= CANVAS_GLIDE_MAX / speed; }
+	app->glide_view    = vi + 1;
+	app->glide_vx      = vx;
+	app->glide_vy      = vy;
+	app->glide_last_ns = time_now_ns();
+	app->animating     = true;
+}
+
+internal void canvas_zoom_at(View *view, Rect rect, f32 mx, f32 my, f32 zoom_by)
+{
+	f32 new_zoom = Clamp(view->cam_target_zoom * expf(zoom_by), 0.08f, 4.0f);
+	// keep the world point under the cursor fixed
+	Vec2f before = canvas_s2w(view, rect, mx, my);
+	view->cam_target_zoom = new_zoom;
+	f32 cx = rect.x0 + rect_w(rect) * 0.5f;
+	f32 cy = rect.y0 + rect_h(rect) * 0.5f;
+	view->cam_target_x = before.x - (mx - cx) / new_zoom;
+	view->cam_target_y = before.y - (my - cy) / new_zoom;
+	view->cam_x    = view->cam_target_x;
+	view->cam_y    = view->cam_target_y;
+	view->cam_zoom = view->cam_target_zoom;
+}
+
+// NOTE: moves the camera and its target together (an ease in progress carries on from there)
+internal void canvas_pan_px(View *view, f32 px, f32 py)
+{
+	f32 dx = px / Max(view->cam_zoom, 0.05f), dy = py / Max(view->cam_zoom, 0.05f);
+	view->cam_target_x += dx;
+	view->cam_target_y += dy;
+	view->cam_x        += dx;
+	view->cam_y        += dy;
+}
+
+// NOTE: like most diagram tools: the wheel / two finger swipe scrolls (vertical moves vertically,
+// sideways or shift+wheel horizontally), ctrl+wheel and a pinch zoom at the cursor. `wheel zooms`
+// brings back zoom on the plain wheel (then ctrl+wheel scrolls). takes = this canvas gets the scroll
+internal void canvas_scroll(App *app, PlatformInput *input, View *view, s32 vi, s32 panel, Rect rect, b32 takes)
+{
+	b32 precise = input->scroll_px_x != 0.0f || input->scroll_px_y != 0.0f;
+	b32 any     = precise || input->scroll_x != 0.0f || input->scroll_y != 0.0f || input->pinch != 0.0f;
+	b32 pressed = ButtonPressed(input->mouse[0]) || ButtonPressed(input->mouse[1]) || ButtonPressed(input->mouse[2]);
+	b32 zoom_mode = ((input->mods & PLATFORM_MOD_CTRL) != 0) != (b32)ui_theme.wheel_zooms;
+
+	// a glide stops for anything new: scrolling, a click, a key
+	if(app->glide_view && (any || pressed || input->key_count)) app->glide_view = 0;
+	if(pressed && app->scroll_capture == vi + 1) app->scroll_capture = 0;
+	if(app->scroll_capture && !precise && time_now_ns() - app->scroll_capture_ns > 400000000ull) app->scroll_capture = 0;
+
+	if(takes && any) {
+		app->layout.focused = panel;
+		b32 shift   = (input->mods & PLATFORM_MOD_SHIFT) != 0;
+		f32 zoom_by = input->pinch; // log scale, + = in
+		f32 pan_x = 0.0f, pan_y = 0.0f;
+		if(precise) {
+			// pixels: 250 px of swipe is one e-fold of zoom, smooth instead of 0.14 a step
+			if(zoom_mode) zoom_by -= input->scroll_px_y * 0.004f;
+			else { pan_x = input->scroll_px_x * CANVAS_TOUCHPAD_GAIN; pan_y = input->scroll_px_y * CANVAS_TOUCHPAD_GAIN; }
+			app->scroll_capture    = vi + 1;
+			app->scroll_capture_ns = time_now_ns();
+		} else {
+			if(zoom_mode) zoom_by -= input->scroll_y * 0.14f;
+			else if(shift) pan_x += input->scroll_y * 48.0f;
+			else pan_y += input->scroll_y * 48.0f;
+			pan_x += input->scroll_x * 48.0f;
+		}
+		if(zoom_by != 0.0f) canvas_zoom_at(view, rect, input->mouse_x, input->mouse_y, zoom_by);
+		if(pan_x != 0.0f || pan_y != 0.0f) {
+			if(precise) canvas_pan_px(view, pan_x, pan_y);
+			else {
+				// a wheel notch: the target moves, the camera eases after it
+				view->cam_target_x += pan_x / Max(view->cam_target_zoom, 0.05f);
+				view->cam_target_y += pan_y / Max(view->cam_target_zoom, 0.05f);
+				app->animating = true;
+			}
+		}
+		if(precise && !zoom_mode) canvas_track_velocity(&app->scroll_vx, &app->scroll_vy, &app->scroll_last_ns, pan_x, pan_y);
+	}
+
+	// the fingers lifted: hand the gesture back, keep moving if they were
+	if(input->scroll_end && app->scroll_capture == vi + 1) {
+		app->scroll_capture = 0;
+		if(!zoom_mode) canvas_glide_start(app, vi, app->scroll_vx, app->scroll_vy, app->scroll_last_ns);
+		app->scroll_vx = app->scroll_vy = 0.0f;
+		app->scroll_last_ns = 0;
+	}
+
+	if(app->glide_view == vi + 1) {
+		u64 now = time_now_ns();
+		f32 dt  = Clamp((f32)((f64)(now - app->glide_last_ns) / 1e9), 0.0f, 0.05f);
+		app->glide_last_ns = now;
+		canvas_pan_px(view, app->glide_vx * dt, app->glide_vy * dt);
+		f32 decay = expf(-dt * CANVAS_GLIDE_DECAY);
+		app->glide_vx *= decay;
+		app->glide_vy *= decay;
+		if(sqrtf(app->glide_vx * app->glide_vx + app->glide_vy * app->glide_vy) < 15.0f) app->glide_view = 0;
+		else app->animating = true;
+	}
+}
+
 internal void canvas_toolbar(App *app, PlatformInput *input, Rect canvas, b32 modal)
 {
 	if(!ui_theme.show_toolbar || app->exporting || rect_h(canvas) < 300.0f) return;
@@ -1468,10 +1637,30 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 		canvas_pan_to_node(app, view, app->active_node);
 	}
 
-	// Instant camera update (static, zero lingering glide animations)
-	view->cam_x    = view->cam_target_x;
-	view->cam_y    = view->cam_target_y;
-	view->cam_zoom = view->cam_target_zoom;
+	// NOTE: the camera. what follows the input directly (touchpad, drags, pinch, glide) moves the camera
+	// and its target together. keys, wheel notches, fit and jump to a node only move the target: the
+	// camera eases there (63% in 45 ms) instead of jumping
+	{
+		f32 dx = view->cam_target_x - view->cam_x, dy = view->cam_target_y - view->cam_y;
+		f32 dz = view->cam_target_zoom / Max(view->cam_zoom, 1e-4f);
+		b32 near_pos  = fabsf(dx) * view->cam_target_zoom < 0.25f && fabsf(dy) * view->cam_target_zoom < 0.25f;
+		b32 near_zoom = fabsf(dz - 1.0f) < 0.002f;
+		if((near_pos && near_zoom) || app->exporting) {
+			view->cam_x    = view->cam_target_x;
+			view->cam_y    = view->cam_target_y;
+			view->cam_zoom = view->cam_target_zoom;
+			view->ease_ns  = 0;
+		} else {
+			u64 now = time_now_ns();
+			f32 dt  = view->ease_ns ? Clamp((f32)((f64)(now - view->ease_ns) / 1e9), 0.0f, 0.05f) : (1.0f / 60.0f);
+			view->ease_ns = now;
+			f32 a = 1.0f - expf(-dt / 0.045f);
+			view->cam_x    += dx * a;
+			view->cam_y    += dy * a;
+			view->cam_zoom *= powf(dz, a); // geometric: zoom eases at an even rate in and out
+			app->animating  = true;
+		}
+	}
 
 	//- background & grid
 	draw_rect(d, rect, COLOR_BG, 0);
@@ -1498,48 +1687,13 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	Rect mm_rect = {rect.x1 - 166.0f, rect.y1 - 114.0f, rect.x1 - 10.0f, rect.y1 - 10.0f};
 	b32  over_mm = ui_theme.show_minimap && ui_hovered(input, mm_rect);
 
+	canvas_scroll(app, input, view, vi, panel, rect, (over && !over_mm) || (!modal && app->scroll_capture == vi + 1));
+
 	if(over && !over_mm) {
 		if(ButtonPressed(input->mouse[0]) || ButtonPressed(input->mouse[1]) || ButtonPressed(input->mouse[2])) {
 			app->canvas_press_x = input->mouse_x;
 			app->canvas_press_y = input->mouse_y;
 		}
-		// Wheel zoom to cursor (or horizontal pan)
-		// NOTE: like most diagram tools: the wheel / two finger swipe scrolls (vertical moves
-		// vertically, sideways or shift+wheel horizontally), ctrl+wheel and a pinch zoom at the
-		// cursor. `wheel zooms` brings back zoom on the plain wheel (then ctrl+wheel scrolls)
-		if(input->scroll_y != 0.0f || input->scroll_x != 0.0f || input->pinch != 0.0f) {
-			app->layout.focused = panel;
-			b32 ctrl  = (input->mods & PLATFORM_MOD_CTRL) != 0;
-			b32 shift = (input->mods & PLATFORM_MOD_SHIFT) != 0;
-			f32 zoom_by = input->pinch; // log scale, + = in
-			f32 pan_x = 0.0f, pan_y = 0.0f;
-			if(ctrl != (b32)ui_theme.wheel_zooms) zoom_by -= input->scroll_y * 0.14f;
-			else if(shift) pan_x += input->scroll_y;
-			else pan_y += input->scroll_y;
-			pan_x += input->scroll_x;
-
-			if(zoom_by != 0.0f) {
-				f32 new_zoom = Clamp(view->cam_target_zoom * expf(zoom_by), 0.08f, 4.0f);
-				// keep the world point under the cursor fixed
-				Vec2f before = canvas_s2w(view, rect, input->mouse_x, input->mouse_y);
-				view->cam_target_zoom = new_zoom;
-				f32 cx = rect.x0 + rect_w(rect) * 0.5f;
-				f32 cy = rect.y0 + rect_h(rect) * 0.5f;
-				view->cam_target_x = before.x - (input->mouse_x - cx) / new_zoom;
-				view->cam_target_y = before.y - (input->mouse_y - cy) / new_zoom;
-				view->cam_x    = view->cam_target_x;
-				view->cam_y    = view->cam_target_y;
-				view->cam_zoom = view->cam_target_zoom;
-			}
-			if(pan_x != 0.0f || pan_y != 0.0f) {
-				// 48 screen pixels per wheel notch, touchpads send fractions of a notch
-				view->cam_target_x += (pan_x * 48.0f) / Max(view->cam_zoom, 0.1f);
-				view->cam_target_y += (pan_y * 48.0f) / Max(view->cam_zoom, 0.1f);
-				view->cam_x = view->cam_target_x;
-				view->cam_y = view->cam_target_y;
-			}
-		}
-
 		// Hover hit test
 		s32 hit_node = diagram_hit_test_node(dia, mworld.x, mworld.y);
 		s32 hit_edge = (hit_node < 0) ? diagram_hit_test_edge(dia, mworld.x, mworld.y, 9.0f / Max(view->cam_zoom, 0.25f)) : -1;
@@ -1759,7 +1913,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 				dia->nodes[marker_node].selected = true;
 				app->active_node = marker_node;
 				app->active_edge = -1;
-				if(marker_link) app_open_link(app, marker_node, dia->repo[0] != 0);
+				if(marker_link) app_open_link(app, marker_node, dia->repo[0] != 0 || diagram_node_repo_owner(dia, marker_node) >= 0);
 				else doc_edit_open(app, DOC_TARGET_NODE, marker_node);
 			} else if(hit_node >= 0 && node_kind_is_lifeline(dia->nodes[hit_node].kind) && mworld.y > dia->nodes[hit_node].y + dia->nodes[hit_node].header_h) {
 				// drag along a lifeline: a new message from here
@@ -1902,6 +2056,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			case CANVAS_DRAG_PAN: {
 				b32 held = input->mouse[2].ended_down || input->mouse[1].ended_down;
 				if(held) {
+					canvas_track_velocity(&app->drag_vx, &app->drag_vy, &app->drag_last_ns, app->canvas_drag_start_x - input->mouse_x, app->canvas_drag_start_y - input->mouse_y);
 					f32 dx = (input->mouse_x - app->canvas_drag_start_x) / Max(view->cam_zoom, 0.05f);
 					f32 dy = (input->mouse_y - app->canvas_drag_start_y) / Max(view->cam_zoom, 0.05f);
 					view->cam_x -= dx; view->cam_y -= dy;
@@ -1914,6 +2069,9 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					app->canvas_drag = CANVAS_DRAG_NONE;
 					// NOTE: a right click that never moved: the menu for the edge under it, or for the canvas
 					f32 px = input->mouse_x - app->canvas_press_x, py = input->mouse_y - app->canvas_press_y;
+					if(px * px + py * py >= 4.0f * 4.0f) canvas_glide_start(app, vi, app->drag_vx, app->drag_vy, app->drag_last_ns);
+					app->drag_vx = app->drag_vy = 0.0f;
+					app->drag_last_ns = 0;
 					if(app->canvas_connect_right && px * px + py * py < 4.0f * 4.0f) {
 						s32 e = app->canvas_press_edge;
 						if(e >= 0 && e < (s32)dia->edge_count && dia->edges[e].alive) {
@@ -2254,7 +2412,14 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	}
 
 	//- render diagram layers: 1. containers -> 2. edges -> 3. nodes -> 4. overlays (guides/rubberband/marquee/minimap/hud)
+	// NOTE: the camera moved since the last frame: scaled text draws smooth, and one more frame comes
+	// after it stops so the text settles crisp on the pixel grid
+	b32 cam_moved = view->cam_x != view->drawn_x || view->cam_y != view->drawn_y || view->cam_zoom != view->drawn_zoom;
+	view->drawn_x = view->cam_x; view->drawn_y = view->cam_y; view->drawn_zoom = view->cam_zoom;
+	app->fonts.moving = cam_moved && !app->exporting;
+	if(cam_moved) app->animating = true;
 	draw_canvas_layers(app, view, rect);
+	app->fonts.moving = false;
 	draw_bend_handles(app, input, view, rect);
 
 	// an empty diagram says how to start
@@ -2379,11 +2544,12 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 		if(tooltip_link) {
 			char url[1024], path[1024];
 			u32  line = 0;
-			b32  has_url  = diagram_link_url(dia, tn->link, url, sizeof(url));
-			b32  has_path = diagram_link_local(dia, tn->link, path, sizeof(path), &line);
-			String8 body = ui_format(scratch.arena, "%s%s%s\nclick: open %s   gx: online   gf: in the editor",
-			                         has_url ? url : "", has_url ? "\n" : "", has_path ? path : "", dia->repo[0] ? "online" : "the file");
-			draw_tooltip(app, tooltip_x, tooltip_y, rect, ui_format(scratch.arena, "%s", tn->link), body);
+			b32  has_url  = diagram_node_link_url(dia, tooltip_node, url, sizeof(url));
+			b32  has_path = diagram_node_link_local(dia, tooltip_node, path, sizeof(path), &line);
+			b32  online   = diagram_node_repo_owner(dia, tooltip_node) >= 0 || dia->repo[0];
+			String8 body = ui_format(scratch.arena, "%s%s%s%s\nclick: open %s   gx: online   gf: in the editor",
+			                         has_url ? url : "", has_url ? "\n" : "", has_path ? path : "", (has_path && !file_exists(path)) ? "  (not cloned: :clone)" : "", online ? "online" : "the file");
+			draw_tooltip(app, tooltip_x, tooltip_y, rect, ui_format(scratch.arena, "%s", tn->link[0] ? tn->link : tn->repo), body);
 		} else {
 			draw_tooltip(app, tooltip_x, tooltip_y, rect, ui_format(scratch.arena, "%s  (click to edit)", tn->name), diagram_doc(dia, tn->doc_off, tn->doc_len));
 		}

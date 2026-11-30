@@ -62,6 +62,8 @@ struct PlatformInput {
 	f32 scroll_x; // horizontal wheel / touchpad scroll
 	f32 scroll_y; // wheel notches this frame, positive = down
 	f32 pinch;    // touchpad pinch this frame: log of the scale change, positive = fingers apart (0 = none)
+	f32 scroll_px_x, scroll_px_y; // touchpad scroll this frame in pixels, 1:1 with the fingers (also in scroll_x/y as notches)
+	b32 scroll_end;               // the fingers left the touchpad this frame: where kinetic scrolling starts
 
 	PlatformKeyEvent keys[PLATFORM_MAX_KEY_EVENTS];
 	u32 key_count;
