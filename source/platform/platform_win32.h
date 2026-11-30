@@ -93,5 +93,6 @@ internal String8 win32_clipboard_get(PlatformWindow *window, Arena *arena);
 #define PlatformWindowSurfaceSource(window)                              (VulkanSurfaceSource{VK_SURFACE_SOURCE_WIN32, (void *)(window)->win32.instance, (void *)(window)->win32.hwnd})
 #define PlatformWindowUiScale(window)                                    ((f32)(window)->win32.dpi / (96.0f * (f32)(window)->win32.scale))
 #define PlatformWindowSetRefresh(window, proc, user)                     ((window)->win32.refresh = (proc), (window)->win32.refresh_user = (user))
+#define PlatformWindowSetTextInput(window, active)                       ((void)(window), (void)(active))
 
 #endif // PLATFORM_WIN32_H

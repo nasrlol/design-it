@@ -1334,10 +1334,128 @@ internal u32 pen_simplify(Vec2f *pts, u32 count, f32 eps, b8 *keep, u32 lo, u32 
 	return 1 + pen_simplify(pts, count, eps, keep, lo, at) + pen_simplify(pts, count, eps, keep, at, hi);
 }
 
+// NOTE: draw-and-hold shape & edge recognizer (Apple Pencil / Pen tool).
+// When the user pauses at the end of a freehand stroke (or draws a closed shape / straight line
+// between two nodes while holding), automatically snaps the sketch into a structured DiagramEdge
+// or NODE_SHAPE (rect, rounded, circle, ellipse, diamond)!
+internal b32 pen_try_recognize_shape(App *app, View *view, b32 held_at_end)
+{
+	Diagram *dia = app->diagram;
+	u32      n   = app->pen_count;
+	if(n < 4 || !held_at_end) return false;
+
+	Vec2f p0 = app->pen_points[0];
+	Vec2f p1 = app->pen_points[n - 1];
+	f32   x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+	f32   path_len = 0.0f;
+	for(u32 i = 0; i < n; ++i) {
+		x0 = Min(x0, app->pen_points[i].x); y0 = Min(y0, app->pen_points[i].y);
+		x1 = Max(x1, app->pen_points[i].x); y1 = Max(y1, app->pen_points[i].y);
+		if(i > 0) {
+			f32 dx = app->pen_points[i].x - app->pen_points[i - 1].x;
+			f32 dy = app->pen_points[i].y - app->pen_points[i - 1].y;
+			path_len += sqrtf(dx * dx + dy * dy);
+		}
+	}
+	f32 w = x1 - x0, h = y1 - y0;
+	f32 diag = sqrtf(w * w + h * h);
+	if(diag < 20.0f / Max(view->cam_zoom, 0.2f) || path_len < 24.0f) return false;
+
+	f32 end_dist = sqrtf((p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y));
+
+	// 1. Straight line / connector recognition: end_dist is close to total path_len
+	if(end_dist > path_len * 0.86f) {
+		diagram_push_undo(dia);
+		s32 a  = canvas_line_end(app, p0.x, p0.y);
+		s32 b  = canvas_line_end(app, p1.x, p1.y);
+		if(b == a) b = canvas_point_at(app, p1.x, p1.y);
+		s32 ei = (a >= 0 && b >= 0) ? diagram_add_edge(dia, a, b, (EdgeKind)app->canvas_connect_kind, "") : -1;
+		edge_new_defaults(dia, ei);
+		if(ei >= 0) {
+			if(app->pen_pressure_samples > 0) {
+				dia->edges[ei].width = Clamp(1.2f + app->pen_pressure_avg * 3.2f, 1.0f, 8.0f);
+			}
+			canvas_select_edge(app, ei);
+			app_message(app, "snapped stroke to line  (u to undo)");
+			return true;
+		}
+	}
+
+	// 2. Closed loop shape recognition: start and end meet within 28% of bounding box diagonal
+	if(end_dist < diag * 0.30f && w >= 24.0f && h >= 20.0f) {
+		f32 cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+		f32 rx = Max(w * 0.5f, 1.0f), ry = Max(h * 0.5f, 1.0f);
+
+		// Measure normalized distance to ellipse vs rectangle vs diamond boundary
+		f32 err_ellipse = 0.0f, err_rect = 0.0f, err_diamond = 0.0f;
+		for(u32 i = 0; i < n; ++i) {
+			f32 nx = fabsf(app->pen_points[i].x - cx) / rx;
+			f32 ny = fabsf(app->pen_points[i].y - cy) / ry;
+			err_ellipse += fabsf(sqrtf(nx * nx + ny * ny) - 1.0f);
+			err_rect    += fabsf(Max(nx, ny) - 1.0f);
+			err_diamond += fabsf((nx + ny) - 1.0f);
+		}
+		err_ellipse /= (f32)n;
+		err_rect    /= (f32)n;
+		err_diamond /= (f32)n;
+
+		u32 shape = SHAPE_ROUNDED;
+		if(err_diamond < err_rect && err_diamond < err_ellipse && err_diamond < 0.22f) {
+			shape = SHAPE_DIAMOND;
+		} else if(err_ellipse < err_rect * 0.92f) {
+			f32 aspect = w / Max(h, 1.0f);
+			shape = (aspect > 0.78f && aspect < 1.28f) ? SHAPE_CIRCLE : SHAPE_ELLIPSE;
+		} else {
+			shape = (app->shape_tool == SHAPE_RECT) ? SHAPE_RECT : SHAPE_ROUNDED;
+		}
+
+		if(ui_theme.snap_to_grid && ui_theme.grid_size >= 8) {
+			f32 g = (f32)ui_theme.grid_size;
+			x0 = roundf(x0 / g) * g;
+			y0 = roundf(y0 / g) * g;
+			w  = Max(roundf(w / g) * g, g * 2.0f);
+			h  = Max(roundf(h / g) * g, g * 2.0f);
+		}
+		if(shape == SHAPE_CIRCLE) {
+			f32 side = Max(w, h);
+			w = h = side;
+		}
+
+		diagram_push_undo(dia);
+		s32 ni = diagram_add_node(dia, NODE_SHAPE, "", x0, y0);
+		if(ni >= 0) {
+			DiagramNode *sn = &dia->nodes[ni];
+			sn->shape       = shape;
+			sn->w           = w;
+			sn->h           = h;
+			sn->manual_size = true;
+			if(app->pen_pressure_samples > 0) {
+				sn->border_width = Clamp(1.2f + app->pen_pressure_avg * 3.0f, 1.0f, 8.0f);
+			}
+			diagram_clear_selection(dia);
+			sn->selected     = true;
+			app->active_node = ni;
+			app->active_edge = -1;
+			dia->dirty       = true;
+			++dia->version;
+			app_message(app, "snapped stroke to %s  (u to undo)", node_shape_name(shape));
+			return true;
+		}
+	}
+	return false;
+}
+
 internal void canvas_finish_pen(App *app, View *view)
 {
 	Diagram *dia = app->diagram;
 	u32      n   = app->pen_count;
+	b32      held = app->pen_last_move_ns && (time_now_ns() - app->pen_last_move_ns >= 280000000ull);
+	if(pen_try_recognize_shape(app, view, held)) {
+		app->pen_count            = 0;
+		app->pen_pressure_avg     = 0.0f;
+		app->pen_pressure_samples = 0;
+		return;
+	}
 	app->pen_count = 0;
 	if(n < 2) return;
 	ScratchArena sc = ScratchGet();
@@ -1365,10 +1483,15 @@ internal void canvas_finish_pen(App *app, View *view)
 	if(ni >= 0) {
 		DiagramNode *sk = &dia->nodes[ni];
 		sk->w = w; sk->h = h; sk->manual_size = true;
+		if(app->pen_pressure_samples > 0 && app->pen_pressure_avg > 0.05f) {
+			sk->border_width = Clamp(1.2f + app->pen_pressure_avg * 3.4f, 1.0f, 10.0f);
+		}
 		diagram_set_doc(dia, &dia->nodes[ni].sketch_off, &dia->nodes[ni].sketch_len, text, size);
 		dia->dirty = true;
 		++dia->version;
 	}
+	app->pen_pressure_avg     = 0.0f;
+	app->pen_pressure_samples = 0;
 	scratch_end(&sc);
 }
 
@@ -1379,8 +1502,8 @@ internal MenuItem *menu_add(App *app, const char *label, const char *key, u32 ac
 internal void menu_show(App *app);
 
 // NOTE: the drawing tools, a strip on the canvas' left: select, shape (a pick list), text, line,
-// pen, entity, node. a tool button stays lit while its tool is on
-typedef enum ToolButton { TB_SELECT, TB_SHAPE, TB_TEXT, TB_LINE, TB_PEN, TB_ENTITY, TB_NODE, TB_COUNT } ToolButton;
+// pen, entity, node, plus undo, redo, command bar (:) for touch/iPadOS. a tool button stays lit while its tool is on
+typedef enum ToolButton { TB_SELECT, TB_SHAPE, TB_TEXT, TB_LINE, TB_PEN, TB_ENTITY, TB_NODE, TB_UNDO, TB_REDO, TB_CMD, TB_COUNT } ToolButton;
 
 internal Rect toolbar_rect(Rect canvas)
 {
@@ -1436,6 +1559,23 @@ internal void toolbar_icon(App *app, u32 b, Rect r, u32 col)
 			draw_border(d, in, col, 0, 1.3f);
 			draw_line(d, in.x0, in.y0 + 5, in.x1, in.y0 + 5, 1.0f, col);
 			break;
+		case TB_UNDO:
+			draw_line(d, in.x0 + 1, cy - 2, in.x1 - 1, cy - 2, 1.5f, col);
+			draw_line(d, in.x1 - 1, cy - 2, in.x1 - 1, cy + 4, 1.5f, col);
+			draw_line(d, in.x1 - 1, cy + 4, cx - 1, cy + 4, 1.5f, col);
+			draw_arrow(d, cx, cy - 2, in.x0, cy - 2, 3.5f, 1.5f, DRAW_ARROW_CHEVRON, col);
+			break;
+		case TB_REDO:
+			draw_line(d, in.x0 + 1, cy - 2, in.x1 - 1, cy - 2, 1.5f, col);
+			draw_line(d, in.x0 + 1, cy - 2, in.x0 + 1, cy + 4, 1.5f, col);
+			draw_line(d, in.x0 + 1, cy + 4, cx + 1, cy + 4, 1.5f, col);
+			draw_arrow(d, cx, cy - 2, in.x1, cy - 2, 3.5f, 1.5f, DRAW_ARROW_CHEVRON, col);
+			break;
+		case TB_CMD: {
+			FontSystem *fonts = &app->fonts;
+			f32 w = font_measure(fonts, FONT_MONO, UI_FONT + 2, str8((char *)":_"));
+			draw_text(d, fonts, FONT_MONO, UI_FONT + 2, cx - w * 0.5f, ui_baseline(app, FONT_MONO, UI_FONT + 2, r.y0, rect_h(r)), str8((char *)":_"), col);
+		} break;
 	}
 }
 
@@ -1602,17 +1742,20 @@ internal void canvas_scroll(App *app, PlatformInput *input, View *view, s32 vi, 
 
 internal void canvas_toolbar(App *app, PlatformInput *input, Rect canvas, b32 modal)
 {
-	if(!ui_theme.show_toolbar || app->exporting || rect_h(canvas) < 300.0f) return;
+	if(!ui_theme.show_toolbar || app->exporting || rect_h(canvas) < 360.0f) return;
 	DrawList   *d     = &app->draw;
 	FontSystem *fonts = &app->fonts;
 	Rect bar = toolbar_rect(canvas);
 	draw_rect(d, bar, color_alpha(COLOR_TAB_ACTIVE, 0.94f), 5);
 	draw_border(d, bar, COLOR_PANEL_EDGE, 5, 1);
-	const char *tips[TB_COUNT] = {"select  (esc)", "shape  (s, :shape)", "text  (t)", "line  (w)", "pen  (b)", "entity", "node  (a)"};
+	const char *tips[TB_COUNT] = {
+		"select  (esc)", "shape  (s, :shape)", "text  (t)", "line  (w)", "pen  (b, hold to snap shape)",
+		"entity", "node  (a)", "undo  (u / 2-finger tap)", "redo  (ctrl+r / 3-finger tap)", "command bar  (:)"
+	};
 	for(u32 b = 0; b < TB_COUNT; ++b) {
 		Rect r   = {bar.x0 + 3, bar.y0 + 3 + 32.0f * b, bar.x1 - 3, bar.y0 + 3 + 32.0f * b + 30.0f};
 		b32  on  = (b == TB_SELECT && app->canvas_tool == TOOL_SELECT) || (b == TB_LINE && app->canvas_tool == TOOL_LINE) ||
-		           (b == TB_PEN && app->canvas_tool == TOOL_PEN) ||
+		           (b == TB_PEN && app->canvas_tool == TOOL_PEN) || (b == TB_CMD && app->overlay == UI_OVERLAY_COMMAND) ||
 		           (app->canvas_tool == TOOL_PLACE && ((b == TB_SHAPE && app->place_kind == NODE_SHAPE && !app->place_text) || (b == TB_TEXT && app->place_text) ||
 		                                               (b == TB_ENTITY && app->place_kind == NODE_ENTITY) || (b == TB_NODE && app->place_kind == NODE_STRUCT)));
 		b32  hov = !modal && ui_hovered(input, r);
@@ -1646,6 +1789,24 @@ internal void canvas_toolbar(App *app, PlatformInput *input, Rect canvas, b32 mo
 				case TB_TEXT:   app->canvas_tool = TOOL_PLACE; app->place_kind = NODE_SHAPE; app->place_text = true; break;
 				case TB_ENTITY: app->canvas_tool = TOOL_PLACE; app->place_kind = NODE_ENTITY; app->place_text = false; break;
 				case TB_NODE:   app->canvas_tool = TOOL_PLACE; app->place_kind = NODE_STRUCT; app->place_text = false; break;
+				case TB_UNDO:
+					if(diagram_undo(app->diagram)) app_message(app, "undo (%u left)", app->diagram->undo_count);
+					else app_message(app, "nothing to undo");
+					break;
+				case TB_REDO:
+					if(diagram_redo(app->diagram)) app_message(app, "redo (%u left)", app->diagram->redo_count);
+					else app_message(app, "nothing to redo");
+					break;
+				case TB_CMD:
+					app->overlay          = UI_OVERLAY_COMMAND;
+					app->overlay_opened   = true;
+					app->input_size       = 0;
+					app->input_cursor     = 0;
+					app->result_cursor    = 0;
+					app->complete_first   = 0;
+					app->complete_picked  = false;
+					app->complete_cycling = false;
+					break;
 			}
 			if(app->canvas_tool == TOOL_PLACE) app_message(app, "click where it goes  (esc: cancel)");
 		}
@@ -1777,6 +1938,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 		s32 port_node   = -1;
 		s32 resize_node = -1;
 		u32 resize_edges = 2 | 8;
+		f32 touch_slop = (input->pointer_kind != PLATFORM_POINTER_MOUSE) ? 5.0f : 0.0f;
 		// NOTE: the selected node has 8 handles: its corners and the middles of its sides
 		if(app->active_node >= 0 && app->active_node < (s32)dia->node_count && dia->nodes[app->active_node].alive && dia->nodes[app->active_node].selected &&
 		   !node_kind_is_lifeline(dia->nodes[app->active_node].kind) && dia->nodes[app->active_node].kind != NODE_POINT && !bend_hit_any(bend_hit)) {
@@ -1784,15 +1946,16 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			Vec2f a0 = canvas_w2s(view, rect, an->x, an->y), a1 = canvas_w2s(view, rect, an->x + an->w, an->y + an->h);
 			// NOTE: a corner moves two sides; along a side (not at its middle, where the port dot is) one
 			f32 mx = input->mouse_x, my = input->mouse_y, cx = (a0.x + a1.x) * 0.5f, cy = (a0.y + a1.y) * 0.5f;
-			b32 near_l = fabsf(mx - a0.x) < 5.0f, near_r = fabsf(mx - a1.x) < 5.0f, near_t = fabsf(my - a0.y) < 5.0f, near_b = fabsf(my - a1.y) < 5.0f;
-			b32 in_x = mx > a0.x - 5.0f && mx < a1.x + 5.0f, in_y = my > a0.y - 5.0f && my < a1.y + 5.0f;
+			f32 edge_r = 5.0f + touch_slop;
+			b32 near_l = fabsf(mx - a0.x) < edge_r, near_r = fabsf(mx - a1.x) < edge_r, near_t = fabsf(my - a0.y) < edge_r, near_b = fabsf(my - a1.y) < edge_r;
+			b32 in_x = mx > a0.x - edge_r && mx < a1.x + edge_r, in_y = my > a0.y - edge_r && my < a1.y + edge_r;
 			u32 e = 0;
 			if(near_l && in_y) e |= 1;
 			if(near_r && in_y) e |= 2;
 			if(near_t && in_x) e |= 4;
 			if(near_b && in_x) e |= 8;
 			b32 corner = (e & 3) && (e & 12);
-			b32 at_port = (!corner && (e & 3) && fabsf(my - cy) < 9.0f) || (!corner && (e & 12) && fabsf(mx - cx) < 9.0f);
+			b32 at_port = (!corner && (e & 3) && fabsf(my - cy) < (9.0f + touch_slop)) || (!corner && (e & 12) && fabsf(mx - cx) < (9.0f + touch_slop));
 			if(e && !at_port && a1.x - a0.x > 14.0f && a1.y - a0.y > 14.0f) { resize_node = app->active_node; resize_edges = e; }
 		}
 		for(s32 cand_i = 0; cand_i < 3 && resize_node < 0; ++cand_i) {
@@ -1803,7 +1966,7 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			if(node_kind_is_lifeline(cn->kind)) continue; // sized by their messages, connected by dragging the line
 			Vec2f sp0 = canvas_w2s(view, rect, cn->x, cn->y);
 			Vec2f sp1 = canvas_w2s(view, rect, cn->x + cn->w, cn->y + cn->h);
-			if(fabsf(input->mouse_x - (sp1.x - 3.5f)) < 8.0f && fabsf(input->mouse_y - (sp1.y - 3.5f)) < 8.0f) {
+			if(fabsf(input->mouse_x - (sp1.x - 3.5f)) < (8.0f + touch_slop) && fabsf(input->mouse_y - (sp1.y - 3.5f)) < (8.0f + touch_slop)) {
 				resize_node = cand;
 				break;
 			}
@@ -1819,9 +1982,10 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					{sp1.x, (sp0.y + sp1.y) * 0.5f},
 					{sp0.x, (sp0.y + sp1.y) * 0.5f},
 				};
+				f32 port_r = 6.5f + touch_slop;
 				for(u32 pi = 0; pi < 4; ++pi) {
 					f32 px = input->mouse_x - ports[pi].x, py = input->mouse_y - ports[pi].y;
-					if(px * px + py * py < 6.5f * 6.5f) {
+					if(px * px + py * py < port_r * port_r) {
 						port_node = cand;
 						break;
 					}
@@ -1864,9 +2028,26 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			app->card_focused     = false;
 			app->canvas_drag_view = vi;
 			if(app->canvas_tool == TOOL_PEN) {
-				app->canvas_drag = CANVAS_DRAG_PEN;
-				app->pen_count   = 0;
-				app->pen_points[app->pen_count++] = mworld;
+				app->canvas_drag          = CANVAS_DRAG_PEN;
+				app->pen_count            = 0;
+				app->pen_last_move_ns     = time_now_ns();
+				app->pen_pressure_avg     = 0.0f;
+				app->pen_pressure_samples = 0;
+				if(input->pen_point_count > 0) {
+					for(u32 p = 0; p < input->pen_point_count && app->pen_count < PEN_MAX_POINTS; ++p) {
+						app->pen_points[app->pen_count++] = canvas_s2w(view, rect, input->pen_points[p].x, input->pen_points[p].y);
+						if(input->pen_points[p].pressure > 0.0f) {
+							app->pen_pressure_avg = (app->pen_pressure_avg * (f32)app->pen_pressure_samples + input->pen_points[p].pressure) / (f32)(app->pen_pressure_samples + 1);
+							++app->pen_pressure_samples;
+						}
+					}
+				} else {
+					app->pen_points[app->pen_count++] = mworld;
+					if(input->pen_pressure > 0.0f) {
+						app->pen_pressure_avg     = input->pen_pressure;
+						app->pen_pressure_samples = 1;
+					}
+				}
 			} else {
 				app->canvas_drag     = CANVAS_DRAG_LINE;
 				app->line_start_node = hit_node;
@@ -2069,13 +2250,31 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 					app->active_node = -1;
 					app->active_edge = -1;
 				}
-				for(u32 i = 0; i < dia->node_count && i < DIAGRAM_MAX_NODES; ++i) app->canvas_marquee_base[i] = dia->nodes[i].selected ? 1 : 0;
-				app->canvas_drag       = CANVAS_DRAG_MARQUEE;
-				app->canvas_drag_view  = vi;
-				app->canvas_marquee_x0 = mworld.x;
-				app->canvas_marquee_y0 = mworld.y;
-				app->canvas_marquee_x1 = mworld.x;
-				app->canvas_marquee_y1 = mworld.y;
+				if(input->pointer_kind == PLATFORM_POINTER_PENCIL) {
+					// NOTE: Apple Pencil on empty canvas in Select mode draws immediately!
+					app->canvas_drag          = CANVAS_DRAG_PEN;
+					app->canvas_drag_view     = vi;
+					app->pen_count            = 0;
+					app->pen_last_move_ns     = time_now_ns();
+					app->pen_pressure_avg     = input->pen_pressure;
+					app->pen_pressure_samples = (input->pen_pressure > 0.0f) ? 1 : 0;
+					app->pen_points[app->pen_count++] = mworld;
+				} else if(input->pointer_kind == PLATFORM_POINTER_TOUCH) {
+					// NOTE: single finger drag on empty canvas pans naturally on iPad
+					app->canvas_connect_right = false;
+					app->canvas_drag          = CANVAS_DRAG_PAN;
+					app->canvas_drag_view     = vi;
+					app->canvas_drag_start_x  = input->mouse_x;
+					app->canvas_drag_start_y  = input->mouse_y;
+				} else {
+					for(u32 i = 0; i < dia->node_count && i < DIAGRAM_MAX_NODES; ++i) app->canvas_marquee_base[i] = dia->nodes[i].selected ? 1 : 0;
+					app->canvas_drag       = CANVAS_DRAG_MARQUEE;
+					app->canvas_drag_view  = vi;
+					app->canvas_marquee_x0 = mworld.x;
+					app->canvas_marquee_y0 = mworld.y;
+					app->canvas_marquee_x1 = mworld.x;
+					app->canvas_marquee_y1 = mworld.y;
+				}
 			}
 			app->last_click_ns = now;
 			app->last_click_x  = input->mouse_x;
@@ -2090,7 +2289,8 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 	if(app->canvas_drag != CANVAS_DRAG_NONE && app->canvas_drag_view == vi) {
 		switch(app->canvas_drag) {
 			case CANVAS_DRAG_PAN: {
-				b32 held = input->mouse[2].ended_down || input->mouse[1].ended_down;
+				b32 held = input->mouse[2].ended_down || input->mouse[1].ended_down ||
+				           (input->pointer_kind == PLATFORM_POINTER_TOUCH && input->mouse[0].ended_down);
 				if(held) {
 					canvas_track_velocity(&app->drag_vx, &app->drag_vy, &app->drag_last_ns, app->canvas_drag_start_x - input->mouse_x, app->canvas_drag_start_y - input->mouse_y);
 					f32 dx = (input->mouse_x - app->canvas_drag_start_x) / Max(view->cam_zoom, 0.05f);
@@ -2396,9 +2596,41 @@ internal void draw_canvas(App *app, PlatformInput *input, s32 panel, View *view,
 			case CANVAS_DRAG_PEN: {
 				app->canvas_cursor = PLATFORM_CURSOR_CROSSHAIR;
 				if(input->mouse[0].ended_down) {
-					Vec2f last = app->pen_points[app->pen_count - 1];
-					f32   step = 1.5f / Max(view->cam_zoom, 0.1f);
-					if(app->pen_count < PEN_MAX_POINTS && (fabsf(mworld.x - last.x) > step || fabsf(mworld.y - last.y) > step)) app->pen_points[app->pen_count++] = mworld;
+					f32 step      = 1.5f / Max(view->cam_zoom, 0.1f);
+					f32 hold_step = 4.0f / Max(view->cam_zoom, 0.1f);
+					if(input->pen_point_count > 0) {
+						for(u32 p = 0; p < input->pen_point_count && app->pen_count < PEN_MAX_POINTS; ++p) {
+							Vec2f pt   = canvas_s2w(view, rect, input->pen_points[p].x, input->pen_points[p].y);
+							Vec2f last = app->pen_points[app->pen_count - 1];
+							if(fabsf(pt.x - last.x) > hold_step || fabsf(pt.y - last.y) > hold_step) app->pen_last_move_ns = time_now_ns();
+							if(fabsf(pt.x - last.x) > step || fabsf(pt.y - last.y) > step) app->pen_points[app->pen_count++] = pt;
+							if(input->pen_points[p].pressure > 0.0f) {
+								app->pen_pressure_avg = (app->pen_pressure_avg * (f32)app->pen_pressure_samples + input->pen_points[p].pressure) / (f32)(app->pen_pressure_samples + 1);
+								++app->pen_pressure_samples;
+							}
+						}
+					} else {
+						Vec2f last = app->pen_points[app->pen_count - 1];
+						if(fabsf(mworld.x - last.x) > hold_step || fabsf(mworld.y - last.y) > hold_step) app->pen_last_move_ns = time_now_ns();
+						if(app->pen_count < PEN_MAX_POINTS && (fabsf(mworld.x - last.x) > step || fabsf(mworld.y - last.y) > step)) app->pen_points[app->pen_count++] = mworld;
+						if(input->pen_pressure > 0.0f) {
+							app->pen_pressure_avg = (app->pen_pressure_avg * (f32)app->pen_pressure_samples + input->pen_pressure) / (f32)(app->pen_pressure_samples + 1);
+							++app->pen_pressure_samples;
+						}
+					}
+					// Live hold-to-snap: if the user holds the pen tip still for 320ms at the end of a
+					// closed loop or straight line, snap it right while the pen is still down!
+					if(app->pen_last_move_ns && time_now_ns() - app->pen_last_move_ns >= 320000000ull) {
+						if(pen_try_recognize_shape(app, view, true)) {
+							app->pen_count            = 0;
+							app->pen_pressure_avg     = 0.0f;
+							app->pen_pressure_samples = 0;
+							app->canvas_drag          = CANVAS_DRAG_NONE;
+							break;
+						}
+						// Only try once per hold pause
+						app->pen_last_move_ns = 0;
+					}
 					app->animating = true;
 				} else {
 					canvas_finish_pen(app, view);

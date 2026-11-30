@@ -463,6 +463,9 @@ struct App {
 	f32            line_start_x, line_start_y;
 	Vec2f          pen_points[PEN_MAX_POINTS];
 	u32            pen_count;
+	u64            pen_last_move_ns;  // timestamp of last pen movement (for draw-and-hold shape snap)
+	f32            pen_pressure_avg;  // smoothed Apple Pencil pressure across the stroke
+	u32            pen_pressure_samples;
 
 	//- file watch (auto revert): the open file's stamp as last loaded / saved / seen
 	char           watch_path[512];

@@ -53,6 +53,13 @@
 #include "platform_win32.h"
 #include "platform_win32.cpp"
 
+#elif PLATFORM_IOS
+
+#include "platform_keysyms.h"
+#include "platform.h"
+#include "platform_ios.h"
+// NOTE: the implementation is platform_ios.mm, its own objective-c++ translation unit
+
 #elif PLATFORM_APPLE
 
 #include "platform_keysyms.h"

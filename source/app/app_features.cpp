@@ -49,7 +49,9 @@ internal void app_spawn_command(const char *command)
 
 internal void app_shell_open(const char *target)
 {
-#if PLATFORM_APPLE
+#if PLATFORM_IOS
+	ios_open_url(target);
+#elif PLATFORM_APPLE
 	const char *argv[] = {"open", target, NULL};
 	app_spawn_argv(argv);
 #else

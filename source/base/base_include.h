@@ -14,6 +14,10 @@
 
 #if defined(__APPLE__)
 #define PLATFORM_APPLE 1
+#include <TargetConditionals.h>
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define PLATFORM_IOS 1
+#endif
 #elif defined(__linux__)
 #define PLATFORM_LINUX 1
 #elif defined(_WIN32)
@@ -24,6 +28,9 @@
 
 #ifndef PLATFORM_APPLE
 #define PLATFORM_APPLE 0
+#endif
+#ifndef PLATFORM_IOS
+#define PLATFORM_IOS 0
 #endif
 #ifndef PLATFORM_LINUX
 #define PLATFORM_LINUX 0

@@ -136,6 +136,9 @@ internal String8 app_data_dir(Arena *arena)
 	else snprintf(appdata, sizeof(appdata), ".");
 	for(char *at = appdata; *at; ++at) if(*at == '\\') *at = '/';
 	snprintf(buffer, sizeof(buffer), "%s/design-it", appdata);
+#elif PLATFORM_IOS
+	const char *home = getenv("HOME");
+	snprintf(buffer, sizeof(buffer), "%s/Documents", home ? home : "/tmp");
 #elif PLATFORM_APPLE
 	const char *home = getenv("HOME");
 	snprintf(buffer, sizeof(buffer), "%s/Library/Application Support/design-it", home ? home : "/tmp");

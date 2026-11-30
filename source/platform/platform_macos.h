@@ -116,6 +116,7 @@ internal String8 macos_clipboard_get_arena(Arena *arena)
 #define PlatformWindowUiScale(window)                                    ((void)(window), 1.0f)
 #define PlatformWindowSurfaceSource(window)                              (VulkanSurfaceSource{VK_SURFACE_SOURCE_METAL, (window)->mac.metal_layer, NULL})
 #define PlatformWindowSetRefresh(window, proc, user)                     ((window)->mac.refresh = (proc), (window)->mac.refresh_user = (user))
+#define PlatformWindowSetTextInput(window, active)                       ((void)(window), (void)(active))
 #endif
 
 #endif // PLATFORM_MACOS_H

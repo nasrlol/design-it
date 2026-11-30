@@ -63,5 +63,6 @@ internal String8             linux_clipboard_get(PlatformWindow *window, Arena *
 #define PlatformClipboardSet(window, data, size)                         linux_clipboard_set(window, data, size)
 #define PlatformClipboardGet(window, arena)                              linux_clipboard_get(window, arena)
 #define PlatformWindowSetRefresh(window, proc, user)                     ((window)->refresh = (proc), (window)->refresh_user = (user))
+#define PlatformWindowSetTextInput(window, active)                       ((void)(window), (void)(active))
 
 #endif // PLATFORM_LINUX_H

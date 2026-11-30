@@ -6027,6 +6027,16 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 	PlatformInput input = *input_raw;
 	input.mouse_x /= zoom;
 	input.mouse_y /= zoom;
+	for(u32 p = 0; p < input.pen_point_count; ++p) {
+		input.pen_points[p].x /= zoom;
+		input.pen_points[p].y /= zoom;
+	}
+	if(input.pen_barrel_tap && app->overlay == UI_OVERLAY_NONE) {
+		// Apple Pencil double-tap on barrel cycles: Pen -> Line -> Select
+		app->canvas_tool = (app->canvas_tool == TOOL_PEN) ? TOOL_LINE : ((app->canvas_tool == TOOL_LINE) ? TOOL_SELECT : TOOL_PEN);
+		const char *tname = (app->canvas_tool == TOOL_PEN) ? "pen" : ((app->canvas_tool == TOOL_LINE) ? "line" : "select");
+		app_message(app, "pencil tool: %s", tname);
+	}
 
 	if(!layout_valid(&app->layout)) ui_layout_default(&app->layout);
 
@@ -6075,6 +6085,11 @@ internal void ui_frame(App *app, PlatformInput *input_raw)
 	}
 
 	app->pan_to_active = false;
+	if(app->window) {
+		b32 wants_kbd = (app->overlay == UI_OVERLAY_SEARCH || app->overlay == UI_OVERLAY_COMMAND ||
+		                 app->overlay == UI_OVERLAY_EDIT   || app->overlay == UI_OVERLAY_DOC);
+		PlatformWindowSetTextInput(app->window, wants_kbd);
+	}
 	if(app->profiler && app->profiler->sampling) app->ticking = true;
 	// NOTE: views drawn before the hovered one saw the old hover: one more frame catches them up
 	HoverRef *a = &app->hover, *b = &app->hover_next;

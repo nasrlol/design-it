@@ -52,6 +52,20 @@ struct PlatformKeyEvent {
 #define PLATFORM_MAX_KEY_EVENTS 64
 #define PLATFORM_MAX_DROPS      8
 #define PLATFORM_DROP_PATH_SIZE 1024
+#define PLATFORM_MAX_PEN_POINTS 32
+
+typedef enum PlatformPointerKind {
+	PLATFORM_POINTER_MOUSE  = 0,
+	PLATFORM_POINTER_TOUCH  = 1,
+	PLATFORM_POINTER_PENCIL = 2,
+} PlatformPointerKind;
+
+typedef struct PlatformPenPoint PlatformPenPoint;
+struct PlatformPenPoint {
+	f32 x;
+	f32 y;
+	f32 pressure;
+};
 
 typedef struct PlatformInput PlatformInput;
 struct PlatformInput {
@@ -72,6 +86,15 @@ struct PlatformInput {
 	u32 held_codes[8]; // the platform's keycodes, which the release matches
 	u32 held_count;
 	b32 held_known;
+
+	// NOTE: touch & stylus (Apple Pencil / iPadOS) extensions
+	u32              pointer_kind; // PlatformPointerKind
+	f32              pen_pressure; // 0..1 when pointer_kind == PLATFORM_POINTER_PENCIL
+	f32              pen_altitude; // radians (0 = flat, pi/2 = perpendicular)
+	f32              pen_azimuth;  // radians
+	b32              pen_barrel_tap; // Apple Pencil double-tap on barrel this frame
+	u32              pen_point_count; // 240Hz coalesced pencil samples this frame
+	PlatformPenPoint pen_points[PLATFORM_MAX_PEN_POINTS];
 
 	PlatformKeyEvent keys[PLATFORM_MAX_KEY_EVENTS];
 	u32 key_count;
