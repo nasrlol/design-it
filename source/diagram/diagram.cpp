@@ -192,6 +192,8 @@ internal void diagram_init(Arena *arena, Diagram *d)
 	d->text_cap        = DIAGRAM_TEXT_CAP;
 	d->text            = PushArrayZero(arena, char, d->text_cap);
 	d->end_slot        = PushArrayZero(arena, f32, d->edge_cap * 2);
+	d->par_slot        = PushArrayZero(arena, u32, d->edge_cap);
+	d->par_epoch       = 0xFFFFFFFFu;
 	d->slot_epoch      = 0xFFFFFFFFu;
 	d->next_id         = 1;
 	d->default_routing = ROUTE_ORTHOGONAL;
@@ -218,6 +220,8 @@ internal void diagram_init_scratch(Arena *arena, Diagram *d)
 	d->text_cap        = DIAGRAM_TEXT_CAP;
 	d->text            = PushArrayZero(arena, char, d->text_cap);
 	d->end_slot        = PushArrayZero(arena, f32, d->edge_cap * 2);
+	d->par_slot        = PushArrayZero(arena, u32, d->edge_cap);
+	d->par_epoch       = 0xFFFFFFFFu;
 	d->slot_epoch      = 0xFFFFFFFFu;
 	d->next_id         = 1;
 	d->default_routing = ROUTE_ORTHOGONAL;

@@ -335,6 +335,14 @@ struct Diagram {
 	u32              slot_epoch;
 	u32              route_epoch;     // bumped by the app every frame: slots are checked once per epoch
 
+	//- transient: parallel edges between the same two nodes (diagram_update_parallel), per edge
+	// rank | total << 16. rebuilt when (alive, src, dst) of any edge changes, not scanned per route
+	u32             *par_slot;
+	u64              par_sig;
+	u32              par_epoch;
+	u32              par_version;
+	u32              par_count;
+
 	//- stats for profiler view
 	u32              visible_nodes;
 	u32              visible_edges;

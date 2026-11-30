@@ -107,9 +107,65 @@ internal Vec2f rect_clip_ray(DiagramNode *n, f32 tx, f32 ty)
 	return Vec2f{cx + dx * s, cy + dy * s};
 }
 
+internal int par_key_compare(const void *a, const void *b)
+{
+	u64 x = *(const u64 *)a, y = *(const u64 *)b;
+	return (x > y) - (x < y);
+}
+
+// NOTE: rank / total of every alive edge among the alive edges joining the same two nodes (either
+// direction), rank in edge index order. was a scan of all edges per routed edge: O(E^2) a frame,
+// 75% of the frame at 2000 edges. now checked once per frame or edit, rebuilt (a sort) only when
+// some edge's alive / src / dst changed. false: no cache (scratch diagram), scan instead
+internal b32 diagram_update_parallel(Diagram *d)
+{
+	if(!d->par_slot) return false;
+	if(d->par_epoch == d->route_epoch && d->par_version == d->version && d->par_count == d->edge_count) return true;
+	d->par_epoch   = d->route_epoch;
+	d->par_version = d->version;
+	d->par_count   = d->edge_count;
+
+	u64 h = 1469598103934665603ull ^ d->edge_count;
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		DiagramEdge *e = &d->edges[i];
+		u64 v = e->alive ? ((u64)(u32)e->src << 32 | (u32)e->dst) : 0xFFFFFFFFFFFFFFFFull;
+		h = (h ^ v) * 1099511628211ull;
+	}
+	if(h == d->par_sig) return true;
+	d->par_sig = h;
+
+	// key: unordered node pair, then edge index. a sort groups each pair's edges in index order
+	ScratchArena sc    = ScratchGet();
+	u64         *keys  = PushArray(sc.arena, u64, d->edge_count + 1);
+	u32          count = 0;
+	for(u32 i = 0; i < d->edge_count; ++i) {
+		DiagramEdge *e = &d->edges[i];
+		d->par_slot[i] = 0;
+		if(!e->alive) continue;
+		u32 a = (u32)(e->src + 1) & 0xFFFF, b = (u32)(e->dst + 1) & 0xFFFF;
+		u32 lo = Min(a, b), hi = Max(a, b);
+		keys[count++] = (u64)lo << 48 | (u64)hi << 32 | i;
+	}
+	qsort(keys, count, sizeof(u64), par_key_compare);
+	for(u32 g = 0; g < count;) {
+		u32 n = 1;
+		while(g + n < count && (keys[g + n] >> 32) == (keys[g] >> 32)) ++n;
+		for(u32 r = 0; r < n; ++r) d->par_slot[(u32)keys[g + r]] = r | (n << 16);
+		g += n;
+	}
+	scratch_end(&sc);
+	return true;
+}
+
 internal void edge_parallel_slot(Diagram *d, s32 edge_index, s32 *out_rank, s32 *out_total)
 {
 	DiagramEdge *e = &d->edges[edge_index];
+	if(e->alive && e->src >= -1 && e->dst >= -1 && e->src < 0xFFFF && e->dst < 0xFFFF && diagram_update_parallel(d)) {
+		u32 slot   = d->par_slot[edge_index];
+		*out_rank  = (s32)(slot & 0xFFFF);
+		*out_total = (s32)(slot >> 16);
+		return;
+	}
 	s32 total = 0, rank = 0;
 	for(u32 i = 0; i < d->edge_count; ++i) {
 		DiagramEdge *o = &d->edges[i];
@@ -308,11 +364,12 @@ internal void ortho_avoid(Diagram *d, DiagramEdge *e, Vec2f sn, Vec2f dn, Vec2f 
 	for(u32 i = 0; i < n; ++i) { bx0 = Min(bx0, pts[i].x); by0 = Min(by0, pts[i].y); bx1 = Max(bx1, pts[i].x); by1 = Max(by1, pts[i].y); }
 	b32 blocked = false;
 	for(u32 i = 0; i < d->node_count && obst_count < ArrayCount(obst); ++i) {
-		if(!node_is_obstacle(d, (s32)i, e)) continue;
 		DiagramNode *o = &d->nodes[i];
 		Rect r = {o->x - 6.0f, o->y - 6.0f, o->x + o->w + 6.0f, o->y + o->h + 6.0f};
-		// only the ones near this path can matter
+		// only the ones near this path can matter. NOTE: the box test first, node_is_obstacle walks
+		// parents and tags (strcmp) and was 55% of a frame at 400 nodes run for every node
 		if(r.x1 < bx0 - 300.0f || r.x0 > bx1 + 300.0f || r.y1 < by0 - 300.0f || r.y0 > by1 + 300.0f) continue;
+		if(!node_is_obstacle(d, (s32)i, e)) continue;
 		obst[obst_count++] = r;
 		for(u32 k = 0; k + 1 < n && !blocked; ++k) blocked = seg_hits_rect(pts[k], pts[k + 1], r);
 	}
